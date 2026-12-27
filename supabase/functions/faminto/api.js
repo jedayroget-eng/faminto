@@ -182,7 +182,7 @@ export function criarApi(db, env) {
     else if (await db.get('SELECT 1 x FROM lojas WHERE id=?', [p.id])) await db.run('INSERT INTO favoritos VALUES(?,?)', [u.id, p.id]);
     return await eu(u);
   });
-  rota('GET', '/pontos', 1, async ({ u }) => { const c = await cfg(); return { saldo: u.pontos, vale: c.ponto_vale, por_real: c.pontos_por_real, max_pct: c.pontos_max_pct, nivel: await nivelDe(u.id), niveis: c.niveis, mov: await db.all('SELECT * FROM pontos_mov WHERE usuario=? ORDER BY id DESC LIMIT 60', [u.id]) }; });
+  rota('GET', '/pontos', 1, async ({ u }) => { const c = await cfg(); return { saldo: u.pontos, por_real: c.pontos_por_real, recompensas: c.recompensas, nivel: await nivelDe(u.id), niveis: c.niveis, mov: await db.all('SELECT * FROM pontos_mov WHERE usuario=? ORDER BY id DESC LIMIT 60', [u.id]) }; });
   rota('POST', '/fotos', 1, async ({ u, b }) => {
     await freio('foto' + u.id, 200, 3600);
     if (typeof b.dados !== 'string' || b.dados.length > 9e5 || !/^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/]+=*$/.test(b.dados)) nao(400, 'Foto inválida ou muito grande.');
@@ -250,13 +250,19 @@ export function criarApi(db, env) {
         if (c.loja) desc_loja = d; else desc_plat = d; cupom = c;
       }
     }
-    const c = await cfg(), maxC = Math.floor((sub - descItens) * c.pontos_max_pct / 100), usaveis = Math.max(0, Math.min(u.pontos, Math.floor(maxC / c.ponto_vale)));
-    const pts_usados = b.pontos ? usaveis : 0, desc_pontos = pts_usados * c.ponto_vale;
+    // Loja de pontos: troca uma recompensa por pedido; o desconto é pago pelo Faminto
+    const c = await cfg(), R_ = c.recompensas, freteCupom = cupom?.tipo === 'frete' ? desc_loja + desc_plat : 0;
+    const recompensas = [
+      { id: 'frete', nome: 'Frete grátis', pts: R_.frete.pts, valor: Math.max(0, taxa - freteCupom) },
+      { id: 'desconto', nome: `${R_.desconto.pct}% de desconto`, pts: R_.desconto.pts, valor: Math.floor((sub - descItens) * R_.desconto.pct / 100) },
+    ].map(x => ({ ...x, ok: u.pontos >= x.pts && x.valor > 0 }));
+    const premio = recompensas.find(x => x.id === b.resgate && x.ok);
+    const pts_usados = premio ? premio.pts : 0, desc_pontos = premio ? premio.valor : 0, descPontosItens = premio?.id === 'desconto' ? desc_pontos : 0;
     const total = sub + taxa - desc_loja - desc_plat - desc_pontos, fx = await planoDe(l.id, mesDe(agora()));
     // Cupom de frete da loja reduz a taxa, não o valor dos itens
     const baseCom = sub - (cupom?.loja && cupom.tipo !== 'frete' ? desc_loja : 0);
-    return { l, linhas, sub, taxa, desc_loja, desc_plat, desc_pontos, pts_usados, usaveis, usaveis_valor: usaveis * c.ponto_vale, total, custo, cupom, cupomErro, tipo, com_pct: fx.pct,
-      comissao: Math.round(baseCom * fx.pct / 100), pts_ganhos: Math.floor((sub - descItens - desc_pontos) / 100 * c.pontos_por_real * (await nivelDe(u.id)).mult), falta: Math.max(0, l.minimo - sub) };
+    return { l, linhas, sub, taxa, desc_loja, desc_plat, desc_pontos, pts_usados, recompensas, resgate: premio?.id || null, saldo: u.pontos, total, custo, cupom, cupomErro, tipo, com_pct: fx.pct,
+      comissao: Math.round(baseCom * fx.pct / 100), pts_ganhos: Math.floor((sub - descItens - descPontosItens) / 100 * c.pontos_por_real * (await nivelDe(u.id)).mult), falta: Math.max(0, l.minimo - sub) };
   }
   rota('POST', '/cotar', 1, async ({ u, b }) => { const { l, cupom, custo, comissao, com_pct, linhas, ...r } = await cotar(u, b); return { ...r, linhas: linhas.map(({ custo, ...x }) => x), aberta: lojaAberta(l, agora()), entrega: l.entrega, retirada: l.retirada, tem_pix: !!l.pix_chave, tmin: l.tmin, tmax: l.tmax }; });
   rota('POST', '/pedidos', 1, async ({ u, b }) => await db.tx(async () => {
@@ -544,7 +550,7 @@ export function criarApi(db, env) {
   rota('PUT', '/dono/config', 2, async ({ b }) => {
     const num = (v, a, z) => { const n = Number(v); return Number.isFinite(n) && n >= a && n <= z ? n : nao(400, 'Revise os números informados.'); };
     const lista = (l, extra, a, z) => { if (!Array.isArray(l) || !l.length || l.length > 10) nao(400, 'Revise os níveis.'); const r = l.map(x => ({ nome: obrig(x.nome, 'nome do nível', 20), min: int(x.min), [extra]: num(x[extra], a, z) })).sort((x, y) => x.min - y.min); r[0].min = 0; return r; };
-    const c = { pontos_por_real: num(b.pontos_por_real, 0, 100), ponto_vale: int(num(b.ponto_vale, 1, 100)), pontos_max_pct: num(b.pontos_max_pct, 0, 100), niveis: lista(b.niveis, 'mult', 0, 10), planos: Object.fromEntries(['inicial', 'mensal', 'comissao'].map(k => [k, { mensal: int(b.planos?.[k]?.mensal), pct: num(b.planos?.[k]?.pct, 0, 50) }])), venc_dia: int(num(b.venc_dia, 1, 28)), venc_aviso: int(num(b.venc_aviso, 0, 31)) };
+    const rc = b.recompensas || {}, c = { pontos_por_real: num(b.pontos_por_real, 0, 100), recompensas: { frete: { pts: int(num(rc.frete?.pts, 1, 1e7)) }, desconto: { pts: int(num(rc.desconto?.pts, 1, 1e7)), pct: num(rc.desconto?.pct, 1, 90) } }, niveis: lista(b.niveis, 'mult', 0, 10), planos: Object.fromEntries(['inicial', 'mensal', 'comissao'].map(k => [k, { mensal: int(b.planos?.[k]?.mensal), pct: num(b.planos?.[k]?.pct, 0, 50) }])), venc_dia: int(num(b.venc_dia, 1, 28)), venc_aviso: int(num(b.venc_aviso, 0, 31)) };
     await db.tx(async () => { for (const k in c) await db.run('INSERT INTO config VALUES(?,?) ON CONFLICT(chave) DO UPDATE SET valor=excluded.valor', [k, JSON.stringify(c[k])]); }); return await cfg();
   });
   rota('POST', '/dono/senha', 2, async ({ b }) => {
