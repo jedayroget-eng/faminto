@@ -87,3 +87,9 @@ button{transition:transform .12s ease-out}button:active:not(:disabled){transform
 @keyframes gira{to{transform:rotate(360deg)}}
 #convite{max-width:640px;margin:0 auto;padding:10px 16px 0}
 #convite .cx{margin:0}
+/* impressão 80 mm */
+#cupom{display:none}
+.mesas{display:grid;grid-template-columns:repeat(auto-fill,minmax(96px,1fr));gap:10px}.mesa{background:var(--s);border-radius:14px;padding:14px 8px;min-height:92px;text-align:center}.mesa.on{background:var(--p);color:var(--sobre)}.mesa b{display:block;font-size:22px}.mesa small{color:inherit}
+@media print{@page{margin:0}body.imprimindo{background:#fff!important;margin:0;padding:0}body.imprimindo>*:not(#cupom){display:none!important}
+body.imprimindo #cupom{display:block;width:72mm;padding:2mm 0 8mm 2mm;color:#000;background:#fff;font:13px/1.35 'Courier New',monospace}
+#cupom h1{font:700 19px/1.2 'Courier New',monospace;text-align:center;margin:0 0 4px}#cupom h2{font:700 16px 'Courier New',monospace;text-align:center;margin:0 0 4px}#cupom p{margin:4px 0;color:#000}#cupom hr{border:0;border-top:1px dashed #000;margin:6px 0}#cupom .li{display:flex;justify-content:space-between;gap:6px}#cupom .op2{padding-left:14px}#cupom .tot{font-size:17px;font-weight:700}#cupom .grande{font-size:16px}#cupom .obs{font-weight:700}#cupom .corte{break-after:page;height:6mm}}

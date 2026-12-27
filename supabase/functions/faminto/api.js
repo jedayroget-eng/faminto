@@ -1,4 +1,5 @@
 // Regras do Faminto. Usa um banco com {all,get,run,tx} e serve tanto o servidor quanto a versão de teste.
+import { guardarResposta } from './whats.js';
 import { CONFIG } from './esquema.js';
 import { pixCopiaCola } from './pix.js';
 
@@ -72,11 +73,12 @@ export function criarApi(db, env) {
   const eu = async u => {
     const { senha, prefs, ...r } = u;
     return { ...r, prefs: J(prefs, []), nivel: await nivelDe(u.id), ponto_vale: (await cfg()).ponto_vale, enderecos: await db.all('SELECT * FROM enderecos WHERE usuario=? ORDER BY id DESC', [u.id]),
+      garcom: await db.all("SELECT l.id,l.nome FROM garcons g JOIN lojas l ON l.id=g.loja WHERE g.usuario=? AND l.status='ativa'", [u.id]),
       favoritos: (await db.all('SELECT loja FROM favoritos WHERE usuario=?', [u.id])).map(x => x.loja), lojas: await db.all('SELECT id,nome,status,logo FROM lojas WHERE dono=?', [u.id]) };
   };
   const pubLoja = async l => {
     const a = await db.get('SELECT AVG(nota) m, COUNT(*) n FROM avaliacoes WHERE loja=?', [l.id]);
-    const { dono, pix_chave, pix_nome, pix_cidade, ...r } = l;
+    const { dono, pix_chave, pix_nome, pix_cidade, whats_ia, whats_id, ...r } = l;
     return { ...r, horarios: J(l.horarios, []), nota: a.m, avaliacoes: a.n, aberta: lojaAberta(l, agora()), tem_pix: !!pix_chave };
   };
   const pubItem = (i, comCusto) => { const { custo, excluido, ...r } = i; r.grupos = J(i.grupos, []); if (comCusto) r.custo = custo; else r.grupos.forEach(g => g.ops.forEach(o => delete o.custo)); return r; };
@@ -85,7 +87,7 @@ export function criarApi(db, env) {
   const verPedido = async (p, lado) => {
     const l = await db.get('SELECT * FROM lojas WHERE id=?', [p.loja]);
     const r = { ...p, endereco: J(p.endereco, null), historico: J(p.historico, []), itens: (await db.all('SELECT * FROM pedido_itens WHERE pedido=?', [p.id])).map(i => ({ ...i, ops: J(i.ops, []), sel: J(i.sel, []) })),
-      loja_nome: l.nome, loja_logo: l.logo, loja_tel: l.tel, loja_end: l.endereco, tmin: l.tmin, tmax: l.tmax, avaliacao: await db.get('SELECT nota,nota_pedido,nota_entrega,texto,resposta FROM avaliacoes WHERE pedido=?', [p.id]) || null,
+      loja_nome: l.nome, loja_logo: l.logo, loja_tel: l.tel, loja_whats: l.whats || l.tel, loja_end: l.endereco, tmin: l.tmin, tmax: l.tmax, avaliacao: await db.get('SELECT nota,nota_pedido,nota_entrega,texto,resposta FROM avaliacoes WHERE pedido=?', [p.id]) || null,
       mensagens: await db.all('SELECT id,de,texto,criado FROM mensagens WHERE pedido=? ORDER BY id', [p.id]) };
     if (lado === 'cliente') {
       delete r.custo; delete r.comissao; delete r.com_pct; r.itens.forEach(i => delete i.custo);
@@ -151,9 +153,9 @@ export function criarApi(db, env) {
     // Os pedidos ficam sem dados pessoais, porque a loja precisa do histórico de vendas
     await db.run("UPDATE pedidos SET nome='Conta excluída',tel=NULL,endereco=NULL,obs=NULL WHERE usuario=?", [u.id]);
     await db.run('DELETE FROM mensagens WHERE pedido IN(SELECT id FROM pedidos WHERE usuario=?)', [u.id]); await db.run('UPDATE pedido_itens SET obs=NULL WHERE pedido IN(SELECT id FROM pedidos WHERE usuario=?)', [u.id]);
-    for (const t of ['sessoes', 'enderecos', 'favoritos', 'pontos_mov', 'push_inscricoes']) await db.run(`DELETE FROM ${t} WHERE usuario=?`, [u.id]);
+    for (const t of ['sessoes', 'enderecos', 'favoritos', 'pontos_mov', 'push_inscricoes', 'garcons']) await db.run(`DELETE FROM ${t} WHERE usuario=?`, [u.id]);
     if (u.foto) await db.run('DELETE FROM fotos WHERE id=? AND usuario=?', [u.foto, u.id]);
-    await db.run("UPDATE lojas SET status='bloqueada',tel=NULL,pix_chave=NULL,pix_nome=NULL WHERE dono=?", [u.id]);
+    await db.run("UPDATE lojas SET status='bloqueada',tel=NULL,whats=NULL,whats_ia=0,whats_id=NULL,pix_chave=NULL,pix_nome=NULL WHERE dono=?", [u.id]);
     await db.run("UPDATE usuarios SET nome='Conta excluída',email=?,tel=NULL,foto=NULL,nasc=NULL,prefs='[]',pontos=0,senha='x' WHERE id=?", ['excluida-' + u.id + '@invalido', u.id]);
     return {};
   });
@@ -375,6 +377,106 @@ export function criarApi(db, env) {
   rota('GET', '/loja-pedidos/:id', 1, async ({ u, p }) => await verPedido(await pedLoja(u, p.id), 'loja'));
   rota('POST', '/loja-pedidos/:id/mensagem', 1, async ({ u, p, b }) => { await falar(await pedLoja(u, p.id), 'loja', b); return {}; });
 
+  // ---------- salão: mesas, garçom e cozinha ----------
+  // atende quem é o lojista, o dono do Faminto ou um garçom cadastrado na loja
+  const noSalao = async (u, id) => {
+    const l = await db.get('SELECT * FROM lojas WHERE id=?', [int(id)]), gerente = !!l && (l.dono === u.id || !!u.admin);
+    if (!l || (!gerente && !await db.get('SELECT 1 x FROM garcons WHERE loja=? AND usuario=?', [l.id, u.id]))) nao(404, 'Loja não encontrada.');
+    if (l.status !== 'ativa' && !gerente) nao(403, 'Esta loja não está no ar.');
+    return { l, gerente };
+  };
+  const numMesa = (l, n) => { const m = int(n); if (m < 1 || m > (l.mesas || 0)) nao(400, 'Mesa inválida.'); return m; };
+  const comandaDe = (l, mesa) => db.get("SELECT * FROM comandas WHERE loja=? AND mesa=? AND status='aberta'", [l.id, mesa]);
+  rota('GET', '/salao/:id', 1, async ({ u, p }) => {
+    const { l, gerente } = await noSalao(u, p.id);
+    const abertas = await db.all("SELECT * FROM comandas WHERE loja=? AND status='aberta'", [l.id]);
+    const comandas = await Promise.all(abertas.map(async c => {
+      const rs = (await db.all('SELECT r.*,u.nome garcom_nome FROM rodadas r JOIN usuarios u ON u.id=r.garcom WHERE r.comanda=? ORDER BY r.id', [c.id])).map(r => ({ id: r.id, status: r.status, total: r.total, criado: r.criado, garcom: String(r.garcom_nome).split(' ')[0], itens: J(r.itens, []) }));
+      const total = rs.filter(r => r.status !== 'cancelada').reduce((s, r) => s + r.total, 0);
+      return { id: c.id, mesa: c.mesa, criado: c.criado, total, rodadas: rs, pix: l.pix_chave && total ? pixCopiaCola({ chave: l.pix_chave, nome: l.pix_nome || l.nome, cidade: l.pix_cidade, centavos: total, txid: 'MESA' + c.id }) : null };
+    }));
+    return { loja: { id: l.id, nome: l.nome, mesas: l.mesas || 0 }, gerente, comandas,
+      itens: (await db.all('SELECT * FROM itens WHERE loja=? AND ativo=1 AND excluido=0 ORDER BY secao,id', [l.id])).map(i => pubItem(i)) };
+  });
+  rota('POST', '/salao/:id/pedir', 1, async ({ u, p, b }) => await db.tx(async () => {
+    const { l } = await noSalao(u, p.id), mesa = numMesa(l, b.mesa);
+    await freio('rod' + u.id, 120, 600);
+    const pedidos = Array.isArray(b.itens) ? b.itens.slice(0, 40) : []; if (!pedidos.length) nao(400, 'Escolha pelo menos um item.');
+    const linhas = [];
+    for (const x of pedidos) {
+      const i = await db.get('SELECT * FROM itens WHERE id=? AND loja=? AND ativo=1 AND excluido=0', [int(x.id), l.id]) || nao(409, 'Um item saiu do cardápio. Atualize a tela.');
+      let unit = i.preco; const ops = [];
+      J(i.grupos, []).forEach((g, k) => {
+        const sel = [...new Set(Array.isArray(x.sel?.[k]) ? x.sel[k] : [])];
+        if (sel.length < g.min || sel.length > g.max) nao(400, `Confira as opções de ${i.nome}: ${g.nome}.`);
+        for (const o of sel) { const op = g.ops[int(o)] || nao(400, 'Opção inválida.'); unit += op.preco; ops.push(op.nome); }
+      });
+      linhas.push({ nome: i.nome, qtd: int(x.qtd, 1, 99), unit, ops, obs: txt(x.obs, 200) });
+    }
+    let c = await comandaDe(l, mesa);
+    if (!c) c = await db.get("INSERT INTO comandas(loja,mesa,status,criado) VALUES(?,?,'aberta',?) RETURNING *", [l.id, mesa, agora()]);
+    const r = await db.get("INSERT INTO rodadas(comanda,loja,garcom,itens,total,status,criado) VALUES(?,?,?,?,?,'cozinha',?) RETURNING id", [c.id, l.id, u.id, JSON.stringify(linhas), linhas.reduce((s, x) => s + x.unit * x.qtd, 0), agora()]);
+    if (l.dono !== u.id) pendentes.push({ usuario: l.dono, titulo: 'Cozinha: mesa ' + mesa, corpo: linhas.map(x => `${x.qtd}× ${x.nome}`).join(', ').slice(0, 150), tag: 'rodada-' + r.id, ir: './?salao=' + l.id + '&aba=cozinha' });
+    return { rodada: r.id };
+  }));
+  rota('POST', '/salao/:id/rodada/:r', 1, async ({ u, p, b }) => await db.tx(async () => {
+    const { l, gerente } = await noSalao(u, p.id);
+    const r = await db.get("SELECT r.*,c.mesa,c.status cstatus FROM rodadas r JOIN comandas c ON c.id=r.comanda WHERE r.id=? AND r.loja=?", [int(p.r), l.id]) || nao(404, 'Pedido não encontrado.');
+    const pode = { pronto: ['cozinha'], entregue: ['pronto'], cancelada: gerente ? ['cozinha', 'pronto', 'entregue'] : ['cozinha'] }[b.status];
+    if (r.cstatus !== 'aberta' || !pode?.includes(r.status)) nao(409, b.status === 'cancelada' ? 'Só o responsável pela loja pode cancelar depois de pronto.' : 'Este pedido mudou. Atualize a tela.');
+    await db.run('UPDATE rodadas SET status=? WHERE id=?', [b.status, r.id]);
+    if (b.status === 'pronto' && r.garcom !== u.id) pendentes.push({ usuario: r.garcom, titulo: `Mesa ${r.mesa}: pedido pronto`, corpo: 'Pode buscar na cozinha.', tag: 'rodada-' + r.id, ir: './?salao=' + l.id });
+    return {};
+  }));
+  rota('POST', '/salao/:id/fechar', 1, async ({ u, p, b }) => await db.tx(async () => {
+    const { l, gerente } = await noSalao(u, p.id), c = await comandaDe(l, numMesa(l, b.mesa)) || nao(409, 'Esta mesa já foi fechada.');
+    const rs = await db.all("SELECT total,status FROM rodadas WHERE comanda=? AND status<>'cancelada'", [c.id]), total = rs.reduce((s, r) => s + r.total, 0);
+    if (rs.some(r => r.status === 'cozinha')) nao(409, 'Ainda há pedido na cozinha.');
+    if (!rs.length) { await db.run("UPDATE comandas SET status='cancelada',total=0,fechado=?,fechado_por=? WHERE id=?", [agora(), u.id, c.id]); return {}; }
+    if (b.total !== undefined && int(b.total) !== total) nao(409, 'A conta mudou. Confira o novo total.');
+    const pag = PAGS.includes(b.pag) ? b.pag : nao(400, 'Escolha como o cliente pagou.');
+    await db.run("UPDATE comandas SET status='fechada',total=?,pag=?,fechado=?,fechado_por=? WHERE id=?", [total, pag, agora(), u.id, c.id]);
+    return {};
+  }));
+  rota('PUT', '/loja/:id/mesas', 1, async ({ u, p, b }) => {
+    const l = await minhaLoja(u, p.id), n = int(b.mesas, 0, 200);
+    if (await db.get("SELECT 1 x FROM comandas WHERE loja=? AND status='aberta' AND mesa>?", [l.id, n])) nao(409, 'Feche as mesas abertas antes de diminuir.');
+    await db.run('UPDATE lojas SET mesas=? WHERE id=?', [n, l.id]); return {};
+  });
+  rota('GET', '/loja/:id/garcons', 1, async ({ u, p }) => await db.all('SELECT u.id,u.nome,u.email FROM garcons g JOIN usuarios u ON u.id=g.usuario WHERE g.loja=? ORDER BY u.nome', [(await minhaLoja(u, p.id)).id]));
+  rota('POST', '/loja/:id/garcons', 1, async ({ u, p, b }) => {
+    const l = await minhaLoja(u, p.id); await freio('gar' + u.id, 30, 3600);
+    const g = await db.get("SELECT id FROM usuarios WHERE email=? AND senha<>'x'", [txt(b.email, 120).toLowerCase()]) || nao(404, 'Não achei conta com esse e-mail. O garçom precisa criar a conta no app primeiro.');
+    await db.run('INSERT INTO garcons(loja,usuario) VALUES(?,?) ON CONFLICT(loja,usuario) DO NOTHING', [l.id, g.id]); return {};
+  });
+  rota('DELETE', '/loja/:id/garcons/:g', 1, async ({ u, p }) => { await db.run('DELETE FROM garcons WHERE loja=? AND usuario=?', [(await minhaLoja(u, p.id)).id, int(p.g)]); return {}; });
+
+  // ---------- WhatsApp ----------
+  rota('GET', '/loja/:id/whats', 1, async ({ u, p }) => {
+    const l = await minhaLoja(u, p.id);
+    const conversas = (await db.all('SELECT * FROM whats_conversas WHERE loja=? ORDER BY ultima DESC LIMIT 30', [l.id])).map(c => ({ id: c.id, nome: c.nome, fone: c.fone, ultima: c.ultima, humano: c.pausada_ate > agora(), msgs: J(c.msgs, []).slice(-15).map(({ id, ...m }) => m) }));
+    return { whats: l.whats || l.tel || '', ia: !!l.whats_ia, conectado: !!(l.whats_id && env.whats?.token), servidor: !!(env.whats?.token && env.whats?.segredo), numero_id: u.admin ? l.whats_id : undefined, conversas };
+  });
+  rota('PUT', '/loja/:id/whats', 1, async ({ u, p, b }) => {
+    const l = await minhaLoja(u, p.id), n = txt(b.whats, 20).replace(/\D/g, '');
+    if (n && (n.length < 10 || n.length > 13)) nao(400, 'Confira o número: DDD e telefone.');
+    // só o dono do Faminto liga um número da Meta a uma loja
+    let id = l.whats_id;
+    if (u.admin && b.numero_id !== undefined) { id = txt(b.numero_id, 30).replace(/\D/g, '') || null; if (id && await db.get('SELECT 1 x FROM lojas WHERE whats_id=? AND id<>?', [id, l.id])) nao(409, 'Este número já está em outra loja.'); }
+    await db.run('UPDATE lojas SET whats=?,whats_ia=?,whats_id=? WHERE id=?', [n || null, b.ia ? 1 : 0, id, l.id]); return {};
+  });
+  const conversaDe = async (u, p) => { const l = await minhaLoja(u, p.id), c = await db.get('SELECT * FROM whats_conversas WHERE id=? AND loja=?', [int(p.c), l.id]) || nao(404, 'Conversa não encontrada.'); return { l, c }; };
+  rota('POST', '/loja/:id/whats/:c/responder', 1, async ({ u, p, b }) => {
+    const { l, c } = await conversaDe(u, p), texto = txt(b.texto, 1000) || nao(400, 'Escreva a mensagem.');
+    if (!l.whats_id || !env.whats?.token) nao(409, 'O número ainda não está conectado à API do WhatsApp.');
+    if (agora() - (J(c.msgs, []).filter(m => m.de === 'cliente').at(-1)?.em || 0) > 864e5) nao(409, 'Passaram 24 horas da última mensagem do cliente; a Meta não permite resposta livre.');
+    await freio('zap' + u.id, 60, 600);
+    await db.run('UPDATE whats_conversas SET pausada_ate=? WHERE id=?', [agora() + 12 * 36e5, c.id]);
+    await guardarResposta(db, c.id, texto, agora(), 'loja');
+    return { _whats: { numero: l.whats_id, para: c.fone, texto } };
+  });
+  rota('POST', '/loja/:id/whats/:c/ia', 1, async ({ u, p }) => { const { c } = await conversaDe(u, p); await db.run('UPDATE whats_conversas SET pausada_ate=0 WHERE id=?', [c.id]); return {}; });
+
   // ---------- relatórios ----------
   // Lucro só entra em pedidos com custo cadastrado em todos os itens
   const SOMA = "COUNT(*) pedidos, COALESCE(SUM(sub),0) itens, COALESCE(SUM(taxa),0) taxas, COALESCE(SUM(desc_loja),0) descontos, COALESCE(SUM(sub+taxa-desc_loja),0) vendas, COALESCE(SUM(comissao),0) comissao, COALESCE(SUM(desc_plat+desc_pontos),0) bancado, COALESCE(SUM(custo),0) custo, COALESCE(SUM(CASE WHEN custo IS NOT NULL THEN sub-desc_loja-comissao-custo END),0) lucro, COALESCE(SUM(CASE WHEN custo IS NOT NULL THEN sub-desc_loja END),0) base_lucro, COALESCE(SUM(sub-desc_loja),0) base_total, COUNT(DISTINCT usuario) clientes";
@@ -387,7 +489,8 @@ export function criarApi(db, env) {
     if (periodo === 'dia') for (let h = 0; h < 24; h++) põe(String(h).padStart(2, '0'), h + 'h');
     else if (periodo === 'ano') { const y = new Date(a + FUSO).getUTCFullYear(); 'jan fev mar abr mai jun jul ago set out nov dez'.split(' ').forEach((r, i) => põe(`${y}-${String(i + 1).padStart(2, '0')}`, r)); }
     else for (let t = a; t < b; t += DIA) { const d = new Date(t + FUSO); põe(d.toISOString().slice(0, 10), periodo === 'semana' ? ['dom', 'seg', 'ter', 'qua', 'qui', 'sex', 'sáb'][d.getUTCDay()] : String(d.getUTCDate())); }
-    return { periodo, ini: a, fim: b, total: await db.get(`SELECT ${SOMA} FROM pedidos WHERE ${W} AND status='entregue'`, [...L, a, b]), antes: await db.get(`SELECT ${SOMA} FROM pedidos WHERE ${W} AND status='entregue'`, [...L, a0, b0]), serie,
+    const salao = loja ? await db.get("SELECT COUNT(*) n, COALESCE(SUM(total),0) total FROM comandas WHERE loja=? AND status='fechada' AND fechado>=? AND fechado<?", [loja, a, b]) : null;
+    return { salao, periodo, ini: a, fim: b, total: await db.get(`SELECT ${SOMA} FROM pedidos WHERE ${W} AND status='entregue'`, [...L, a, b]), antes: await db.get(`SELECT ${SOMA} FROM pedidos WHERE ${W} AND status='entregue'`, [...L, a0, b0]), serie,
       cancelados: (await db.get(`SELECT COUNT(*) n FROM pedidos WHERE ${W} AND status='cancelado'`, [...L, a, b])).n, andamento: (await db.get(`SELECT COUNT(*) n FROM pedidos WHERE ${W} AND status NOT IN('entregue','cancelado')`, [...L, a, b])).n,
       pags: await db.all(`SELECT pag,COUNT(*) n,SUM(total) v FROM pedidos WHERE ${W} AND status='entregue' GROUP BY pag ORDER BY v DESC`, [...L, a, b]),
       itens: loja ? await db.all(`SELECT pi.nome,SUM(pi.qtd) qtd,SUM(pi.qtd*pi.unit) receita,CASE WHEN COUNT(*)=COUNT(pi.custo) THEN SUM(pi.qtd*pi.custo) END custo FROM pedido_itens pi JOIN pedidos ON pedidos.id=pi.pedido WHERE ${W} AND status='entregue' GROUP BY pi.item,pi.nome ORDER BY receita DESC LIMIT 100`, [...L, a, b]) : [] };

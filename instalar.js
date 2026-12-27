@@ -51,7 +51,6 @@ A.baixarApp = async () => {
 };
 new MutationObserver(() => { desenhar(); if (temPush && S.eu && enviado !== S.eu.id) { enviado = S.eu.id; inscrever().catch(() => {}); } }).observe(document.querySelector('#app'), { childList: true });
 // Toque na notificação abre o pedido certo
-const abrirDestino = q => { const p = new URLSearchParams(q.replace(/^[^?]*/, '')), id = p.get('pedido'), loja = p.get('pedidosLoja'); if (/^\d+$/.test(id || '')) ir('pedido', { id }); else if (/^\d+$/.test(loja || '')) ir('minhaLoja', { id: loja, sub: 'pedidos' }); };
+export const abrirDestino = q => { const p = new URLSearchParams(q.replace(/^[^?]*/, '')), id = p.get('pedido'), loja = p.get('pedidosLoja'), salao = p.get('salao'); if (/^\d+$/.test(salao || '')) return ir('salao', { id: salao, sub: p.get('aba') || 'mesas' }); if (/^\d+$/.test(id || '')) ir('pedido', { id }); else if (/^\d+$/.test(loja || '')) ir('minhaLoja', { id: loja, sub: 'pedidos' }); };
 navigator.serviceWorker?.addEventListener('message', e => abrirDestino(e.data?.ir || ''));
-if (S.eu) abrirDestino(location.search);
 desenhar();

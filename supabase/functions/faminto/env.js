@@ -4,7 +4,7 @@ import { Buffer } from 'node:buffer';
 const cfg = n => globalThis.Deno?.env.get(n) || '';
 async function postar(url, cabecalho, corpo) {
   const r = await fetch(url, { method: 'POST', headers: { ...cabecalho, 'content-type': 'application/json' }, body: JSON.stringify(corpo) });
-  if (!r.ok) throw new Error('e-mail recusado: ' + r.status + ' ' + (await r.text()).slice(0, 300));
+  if (!r.ok) throw new Error('envio recusado: ' + r.status + ' ' + (await r.text()).slice(0, 300));
 }
 const correio = {
   pronto: () => !!((cfg('BREVO_API_KEY') || cfg('RESEND_API_KEY')) && cfg('EMAIL_REMETENTE')),
@@ -24,7 +24,17 @@ const push = {
     return q.status;
   },
 };
+// WhatsApp (API oficial da Meta) e a IA que responde. Sem essas chaves, o atendimento automático fica desligado.
+const whats = {
+  get token() { return cfg('WHATS_TOKEN'); }, get segredo() { return cfg('WHATS_APP_SECRET'); }, get verificacao() { return cfg('WHATS_VERIFY_TOKEN'); }, get chaveIA() { return cfg('ANTHROPIC_API_KEY'); },
+  async enviar({ numero, para, texto }) {
+    if (!this.token) return;
+    await postar(`https://graph.facebook.com/v23.0/${numero}/messages`, { authorization: 'Bearer ' + this.token }, { messaging_product: 'whatsapp', to: para, type: 'text', text: { body: texto } });
+  },
+};
+
 export const env = {
+  whats,
   correio,
   push,
   token: () => randomBytes(32).toString('hex'),
