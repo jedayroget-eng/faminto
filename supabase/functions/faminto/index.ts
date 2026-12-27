@@ -1,4 +1,6 @@
 import postgres from 'npm:postgres@3.4.5';
+import webpush from 'npm:web-push@3.6.7';
+import { env } from './env.js';
 import { atender } from './servidor.js';
 import { bancoDe } from './banco.js';
 
@@ -14,4 +16,5 @@ const rodar = (escreve: boolean, fn: (db: unknown) => unknown) => escreve
   ? sql.begin(async (t: any) => { await t`select pg_advisory_xact_lock(727001)`; return await fn(bancoDe(roda(t), roda(solta))); })
   : fn(bancoDe(roda(sql), roda(solta)));
 
+env.push.lib = webpush;
 Deno.serve((req: Request) => atender(req, rodar));

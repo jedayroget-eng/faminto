@@ -1,5 +1,5 @@
 import { S, T, A, F, M, $, api, pintar, ir, aba, voltar, fechar, avisar, atual, tema, guardar, ler, pilha } from './base.js';
-import './cliente.js'; import './gestao.js'; import './avisos.js';
+import './cliente.js'; import './gestao.js'; import './avisos.js'; import './instalar.js';
 Object.assign(A, { ir: ({ t, a, ...p }) => ir(t, p), aba: d => aba(d.t), voltar, fechar, recarregar: () => pintar() });
 // Bolinha girando no botão enquanto o app espera (só aparece se demorar um instante)
 const girar = b => { if (!b) return () => {}; const t = setTimeout(() => { if (getComputedStyle(b).position === 'static') b.classList.add('rel'); b.classList.add('girando'); b.setAttribute('aria-busy', 'true'); }, 120); return () => { clearTimeout(t); b.classList.remove('girando', 'rel'); b.removeAttribute('aria-busy'); }; };

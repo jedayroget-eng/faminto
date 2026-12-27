@@ -85,3 +85,5 @@ button{transition:transform .12s ease-out}button:active:not(:disabled){transform
 .girando::after{content:'';position:absolute;top:50%;left:50%;width:22px;height:22px;margin:-11px 0 0 -11px;border-radius:50%;border:3px solid var(--p);border-right-color:transparent;box-sizing:border-box;animation:gira .7s linear infinite}
 .bt.girando{color:transparent}.bt.girando::after{border-color:var(--sobre);border-right-color:transparent}.bt.b2.girando::after{border-color:var(--t);border-right-color:transparent}
 @keyframes gira{to{transform:rotate(360deg)}}
+#convite{max-width:640px;margin:0 auto;padding:10px 16px 0}
+#convite .cx{margin:0}

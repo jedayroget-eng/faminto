@@ -151,7 +151,7 @@ export function criarApi(db, env) {
     // Os pedidos ficam sem dados pessoais, porque a loja precisa do histórico de vendas
     await db.run("UPDATE pedidos SET nome='Conta excluída',tel=NULL,endereco=NULL,obs=NULL WHERE usuario=?", [u.id]);
     await db.run('DELETE FROM mensagens WHERE pedido IN(SELECT id FROM pedidos WHERE usuario=?)', [u.id]); await db.run('UPDATE pedido_itens SET obs=NULL WHERE pedido IN(SELECT id FROM pedidos WHERE usuario=?)', [u.id]);
-    for (const t of ['sessoes', 'enderecos', 'favoritos', 'pontos_mov']) await db.run(`DELETE FROM ${t} WHERE usuario=?`, [u.id]);
+    for (const t of ['sessoes', 'enderecos', 'favoritos', 'pontos_mov', 'push_inscricoes']) await db.run(`DELETE FROM ${t} WHERE usuario=?`, [u.id]);
     if (u.foto) await db.run('DELETE FROM fotos WHERE id=? AND usuario=?', [u.foto, u.id]);
     await db.run("UPDATE lojas SET status='bloqueada',tel=NULL,pix_chave=NULL,pix_nome=NULL WHERE dono=?", [u.id]);
     await db.run("UPDATE usuarios SET nome='Conta excluída',email=?,tel=NULL,foto=NULL,nasc=NULL,prefs='[]',pontos=0,senha='x' WHERE id=?", ['excluida-' + u.id + '@invalido', u.id]);
@@ -252,6 +252,8 @@ export function criarApi(db, env) {
       [u.id, q.l.id, 'novo', q.tipo, u.nome, u.tel, JSON.stringify(end), q.sub, q.taxa, q.desc_loja, q.desc_plat, q.desc_pontos, q.total, q.cupom?.id ?? null, q.cupom?.codigo ?? null, q.pts_usados, q.pts_ganhos, q.com_pct, q.comissao, q.custo, pag, troco, txt(b.obs, 300), JSON.stringify([['novo', t]]), t]);
     for (const i of q.linhas) await db.run('INSERT INTO pedido_itens(pedido,item,nome,qtd,unit,custo,ops,sel,obs) VALUES(?,?,?,?,?,?,?,?,?)', [ped.id, i.item, i.nome, i.qtd, i.unit, i.custo, JSON.stringify(i.ops), JSON.stringify(i.sel), i.obs]);
     await pontua(u.id, -q.pts_usados, 'Usados no pedido', ped.id);
+    await noticiar(ped, 'novo');
+    pendentes.push({ usuario: q.l.dono, titulo: 'Novo pedido', corpo: `Pedido #${ped.id} em ${q.l.nome}. Toque para aceitar.`, tag: 'loja-' + ped.id, ir: './?pedidosLoja=' + q.l.id });
     return await verPedido(ped, 'cliente');
   }));
   rota('GET', '/pedidos', 1, async ({ u }) => Promise.all((await db.all('SELECT * FROM pedidos WHERE usuario=? ORDER BY criado DESC LIMIT 200', [u.id])).map(p => verPedido(p, 'cliente'))));
@@ -259,11 +261,49 @@ export function criarApi(db, env) {
   const pedLoja = async (u, id) => { const p = await db.get('SELECT * FROM pedidos WHERE id=?', [id]) || nao(404, 'Pedido não encontrado.'); await minhaLoja(u, p.loja); return p; };
   rota('GET', '/pedidos-ativos', 1, async ({ u }) => await db.all("SELECT p.id,p.status,p.tipo,l.nome loja_nome FROM pedidos p JOIN lojas l ON l.id=p.loja WHERE p.usuario=? AND p.status IN('novo','preparo','saiu') ORDER BY p.criado DESC", [u.id]));
   rota('GET', '/pedidos/:id', 1, async ({ u, p }) => await verPedido(await meuPed(u, p.id), 'cliente'));
+  // ---------- notificações ----------
+  const pendentes = []; // saem só depois que o pedido é gravado
+  async function noticiar(p, para) {
+    const loja = (await db.get('SELECT nome FROM lojas WHERE id=?', [p.loja]))?.nome || 'A loja';
+    const [titulo, corpo] = {
+      novo: ['Pedido feito', `${loja} recebeu o seu pedido #${p.id}.`],
+      preparo: ['Pedido aceito', `${loja} está preparando o pedido #${p.id}.`],
+      saiu: p.tipo === 'retirada' ? ['Pronto para retirar', `O pedido #${p.id} está esperando você em ${loja}.`] : ['Pedido em trânsito', `O pedido #${p.id} saiu para entrega.`],
+      entregue: ['Pedido finalizado', `O pedido #${p.id} foi concluído. Que tal avaliar?`],
+      cancelado: ['Pedido cancelado', `O pedido #${p.id} foi cancelado.`],
+    }[para];
+    pendentes.push({ usuario: p.usuario, titulo, corpo, tag: 'pedido-' + p.id, ir: './?pedido=' + p.id });
+  }
+  // só aceitamos endereços dos serviços de notificação dos navegadores
+  const PUSH = /^https:\/\/(fcm\.googleapis\.com|([a-z0-9-]+\.)*push\.apple\.com|updates\.push\.services\.mozilla\.com|([a-z0-9-]+\.)*notify\.windows\.com)\//;
+  const chaves = async () => {
+    let k = await db.get('SELECT publica,privada FROM push_chaves WHERE id=1');
+    if (!k) { const n = env.push.gerar(); await db.run('INSERT INTO push_chaves(id,publica,privada) VALUES(1,?,?) ON CONFLICT(id) DO NOTHING', [n.publicKey, n.privateKey]); k = await db.get('SELECT publica,privada FROM push_chaves WHERE id=1'); }
+    return k;
+  };
+  rota('GET', '/push/chave', 0, async () => ({ chave: (await chaves()).publica }));
+  rota('POST', '/push', 1, async ({ u, b }) => {
+    const e = String(b.endpoint || ''), p = String(b.keys?.p256dh || ''), s = String(b.keys?.auth || '');
+    if (e.length > 1000 || !PUSH.test(e) || !/^[\w=+/-]{80,100}$/.test(p) || !/^[\w=+/-]{16,40}$/.test(s)) nao(400, 'Este aparelho não pôde ser cadastrado para avisos.');
+    await db.run('INSERT INTO push_inscricoes(endpoint,usuario,p256dh,auth,criado) VALUES(?,?,?,?,?) ON CONFLICT(endpoint) DO UPDATE SET usuario=excluded.usuario, p256dh=excluded.p256dh, auth=excluded.auth, criado=excluded.criado', [e, u.id, p, s, agora()]);
+    await db.run('DELETE FROM push_inscricoes WHERE usuario=? AND endpoint NOT IN(SELECT endpoint FROM push_inscricoes WHERE usuario=? ORDER BY criado DESC LIMIT 8)', [u.id, u.id]);
+    return {};
+  });
+  rota('POST', '/push/sair', 1, async ({ u, b }) => { await db.run('DELETE FROM push_inscricoes WHERE endpoint=? AND usuario=?', [String(b.endpoint || ''), u.id]); return {}; });
+  async function envios() {
+    if (!pendentes.length) return [];
+    const k = await chaves(), lista = [];
+    for (const { usuario, ...dados } of pendentes.splice(0)) for (const i of await db.all('SELECT endpoint,p256dh,auth FROM push_inscricoes WHERE usuario=?', [usuario]))
+      lista.push({ inscricao: { endpoint: i.endpoint, keys: { p256dh: i.p256dh, auth: i.auth } }, chaves: k, dados });
+    return lista;
+  }
+
   async function mudar(p, para, motivo) {
     const h = J(p.historico, []); h.push([para, agora()]);
     await db.run('UPDATE pedidos SET status=?,historico=?,motivo=? WHERE id=?', [para, JSON.stringify(h), motivo || null, p.id]);
     if (para === 'entregue') { await db.run('UPDATE pedidos SET pago=1 WHERE id=?', [p.id]); await pontua(p.usuario, p.pts_ganhos, 'Ganhos no pedido', p.id); }
     if (para === 'cancelado') await pontua(p.usuario, p.pts_usados, 'Devolvidos (pedido cancelado)', p.id);
+    await noticiar(p, para);
   }
   rota('POST', '/pedidos/:id/cancelar', 1, async ({ u, p }) => await db.tx(async () => { const x = await meuPed(u, p.id); if (x.status !== 'novo') nao(409, 'A loja já aceitou. Fale com ela pelo chat do pedido.'); await mudar(x, 'cancelado', 'Cancelado pelo cliente'); return await verPedido(await meuPed(u, p.id), 'cliente'); }));
   rota('POST', '/pedidos/:id/avaliar', 1, async ({ u, p, b }) => {
@@ -388,7 +428,8 @@ export function criarApi(db, env) {
         const s = token && await db.get('SELECT u.* FROM sessoes s JOIN usuarios u ON u.id=s.usuario WHERE s.hash=? AND s.expira>?', [env.sha(token), agora()]);
         u = s || nao(401, 'Entre na sua conta para continuar.'); if (r.nivel === 2 && !u.admin) nao(403, 'Acesso só para o dono do Faminto.');
       }
-      return r.fn({ u, b: corpo && typeof corpo === 'object' ? corpo : {}, p: { ...m.groups }, token, ip });
+      const out = await r.fn({ u, b: corpo && typeof corpo === 'object' ? corpo : {}, p: { ...m.groups }, token, ip }), push = await envios();
+      return push.length ? { ...out, _push: push } : out;
     }
     nao(404, 'Endereço não encontrado.');
   }

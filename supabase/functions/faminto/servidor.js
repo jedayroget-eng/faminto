@@ -27,6 +27,15 @@ export async function atender(req, rodar) {
       delete r._correio;
       if (globalThis.EdgeRuntime) globalThis.EdgeRuntime.waitUntil(envio); else await envio;
     }
+    if (r && r._push) {
+      const envio = Promise.allSettled(r._push.map(async m => {
+        const st = await env.push.enviar(m);
+        // aparelho que não existe mais é apagado
+        if (st === 404 || st === 410) await rodar(true, db => db.run('DELETE FROM push_inscricoes WHERE endpoint=?', [m.inscricao.endpoint]));
+      })).then(rs => rs.forEach(x => x.status === 'rejected' && console.error(x.reason)));
+      delete r._push;
+      if (globalThis.EdgeRuntime) globalThis.EdgeRuntime.waitUntil(envio); else await envio;
+    }
     return json(r);
   } catch (e) {
     if (e instanceof Erro) return json({ erro: e.message }, e.status);

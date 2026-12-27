@@ -12,8 +12,21 @@ const correio = {
     ? postar('https://api.brevo.com/v3/smtp/email', { 'api-key': cfg('BREVO_API_KEY') }, { sender: { name: 'Faminto', email: cfg('EMAIL_REMETENTE') }, to: [{ email: para }], subject: assunto, htmlContent: html })
     : postar('https://api.resend.com/emails', { authorization: 'Bearer ' + cfg('RESEND_API_KEY') }, { from: 'Faminto <' + cfg('EMAIL_REMETENTE') + '>', to: [para], subject: assunto, html }),
 };
+// Notificações no celular (Web Push). A biblioteca é entregue por quem liga o servidor.
+const push = {
+  lib: null,
+  gerar: () => push.lib.generateVAPIDKeys(),
+  async enviar({ inscricao, chaves, dados }) {
+    const r = push.lib.generateRequestDetails(inscricao, JSON.stringify(dados), { TTL: 3600, urgency: 'high', vapidDetails: { subject: 'https://faminto.online', publicKey: chaves.publica, privateKey: chaves.privada } });
+    delete r.headers['Content-Length'];
+    const q = await fetch(r.endpoint, { method: r.method, headers: r.headers, body: r.body, redirect: 'error', signal: AbortSignal.timeout(8000) });
+    if (!q.ok && q.status !== 404 && q.status !== 410) console.error('notificação recusada', q.status, (await q.text()).slice(0, 200));
+    return q.status;
+  },
+};
 export const env = {
   correio,
+  push,
   token: () => randomBytes(32).toString('hex'),
   sha: s => createHash('sha256').update(String(s)).digest('hex'),
   hash: s => { const sal = randomBytes(16); return sal.toString('hex') + ':' + scryptSync(String(s), sal, 32).toString('hex'); },
