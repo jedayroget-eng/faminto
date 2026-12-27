@@ -5,6 +5,7 @@ import { ic } from './arte.js';
 import { abaWhats } from './whats.js';
 import { imprimir, viaPedido, imprimirNovos, automatico, ligarAutomatico } from './imprimir.js';
 const pc = v => v.toFixed(1).replace('.', ',') + '%', DIAS = ['Domingo', 'Segunda', 'Terça', 'Quarta', 'Quinta', 'Sexta', 'Sábado'];
+import qrcode from './vendor/qrcode.js';
 const abas = (l, on) => `<div class="abas">${l.map(([k, r]) => `<button data-a="sub" data-k="${k}" class="${k === on ? 'on' : ''}">${r}</button>`).join('')}</div>`;
 A.sub = d => { atual().p.sub = d.k; pintar(); };
 const inp = (n, r, v, x = '') => `<label>${r}<input name="${n}" value="${esc(v ?? '')}" ${x}></label>`, din = (n, r, v, x = '') => inp(n, r, num(v), `inputmode="decimal" placeholder="0,00" ${x}`);
@@ -25,7 +26,7 @@ F.loja = async b => {
 let L; const url = r => `/loja/${L.id}${r}`;
 T.minhaLoja = { aba: 'perfil', nome: 'Minha loja', login: true, largo: true, vivo: 10, async ver(p) {
   L = await api('GET', '/loja/' + p.id); const sub = p.sub || 'pedidos'; if (p.sub === undefined) p.sub = 'pedidos';
-  return `<div class="lin quebra" style="margin-bottom:14px">${foto(L.logo).replace('class="foto "', 'class="foto" style="width:54px;height:54px;border-radius:50%"')}<div class="g"><h1>${esc(L.nome)}</h1><small>${L.status === 'pendente' ? 'Em análise pelo Faminto' : L.status === 'bloqueada' ? 'Bloqueada' : L.aberta ? 'Aberta agora' : L.pausada ? 'Pausada por você' : 'Fora do horário'}</small></div>${L.status === 'ativa' ? `<button class="bt b2 peq" data-a="pausar">${L.pausada ? 'Reabrir loja' : 'Pausar loja'}</button>` : ''}</div>
+  return `<div class="lin quebra" style="margin-bottom:14px">${foto(L.logo).replace('class="foto "', 'class="foto" style="width:54px;height:54px;border-radius:50%"')}<div class="g"><h1>${esc(L.nome)}</h1><small>${L.status === 'pendente' ? 'Em análise pelo Faminto' : L.status === 'bloqueada' ? 'Bloqueada' : L.aberta ? 'Aberta agora' : L.pausada ? 'Pausada por você' : 'Fora do horário'}</small></div>${L.status === 'ativa' ? `<button class="bt peq" data-a="meuLink">Meu link</button><button class="bt b2 peq" data-a="pausar">${L.pausada ? 'Reabrir loja' : 'Pausar loja'}</button>` : ''}</div>
   ${faixaAcerto(L.acerto)}
   ${abas([['pedidos', 'Pedidos'], ['mesas', 'Mesas'], ['whats', 'WhatsApp'], ['cardapio', 'Cardápio'], ['relatorios', 'Relatórios'], ['cupons', 'Cupons'], ['parceiro', 'Meu plano'], ['notas', 'Avaliações'], ['dados', 'Dados da loja']], sub)}${await P[sub](p)}`;
 } };
@@ -34,6 +35,13 @@ const nomeMes = m => NOMES_MES[+m.slice(5) - 1], diaMes = t => new Date(t).toLoc
 const prazo = x => x.dias < 0 ? `Venceu há ${-x.dias} ${x.dias === -1 ? 'dia' : 'dias'}` : x.dias === 0 ? 'Vence hoje' : `Vence em ${x.dias} ${x.dias === 1 ? 'dia' : 'dias'}`;
 const faixaAcerto = x => !x || !x.avisar ? '' : `<button class="acerto" data-a="verAcerto" data-mes="${x.mes}"><span class="g"><b>${prazo(x)} · ${diaMes(x.vence)}</b><small>${x.fechado ? `Acerto de ${nomeMes(x.mes)}` : `Acerto de ${nomeMes(x.mes)} até agora (o mês ainda não fechou)`}</small></span><span class="v"><small>A pagar</small><b>${R(x.valor)}</b></span></button>`;
 A.verAcerto = d => { rel = { per: 'mes', ref: d.mes + '-01' }; atual().p.sub = 'relatorios'; pintar(); };
+const linkLoja = () => `https://faminto.online/?loja=${L.id}`;
+A.meuLink = () => {
+  const q = qrcode(0, 'M'); q.addData(linkLoja()); q.make();
+  abrir(topoFolha('Meu link') + `<p class="m">Quem abre este link cai direto no seu cardápio. Coloque na bio do Instagram, na resposta do WhatsApp e imprima o QR Code no balcão.</p><div style="background:#fff;border-radius:12px;padding:14px;width:240px;margin:14px auto">${q.createSvgTag({ scalable: true, margin: 0 })}</div><div class="cod">${linkLoja()}</div><button class="bt cheio" style="margin-top:12px" data-a="copiarLink">Copiar link</button>${navigator.share ? '<button class="bt b2 cheio" style="margin-top:10px" data-a="enviarLink">Compartilhar</button>' : ''}`);
+};
+A.copiarLink = async () => { try { await navigator.clipboard.writeText(linkLoja()); avisar('Link copiado.'); } catch { avisar('Toque no link para selecionar e copiar.'); } };
+A.enviarLink = async () => { try { await navigator.share({ title: L.nome, text: `Peça no ${L.nome} pelo Faminto`, url: linkLoja() }); } catch {} };
 A.pausar = async () => { await api('POST', url('/pausar')); pintar(); };
 const P = {};
 let vistos = null;

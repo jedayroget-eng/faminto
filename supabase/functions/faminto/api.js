@@ -191,18 +191,19 @@ export function criarApi(db, env) {
 
   // ---------- vitrine ----------
   rota('GET', '/lojas', 0, async () => {
-    const ls = await Promise.all((await db.all("SELECT * FROM lojas WHERE status='ativa'")).map(pubLoja)), t = agora();
+    const ls = await Promise.all((await db.all("SELECT * FROM lojas WHERE status='ativa' AND demo=0")).map(pubLoja)), t = agora();
     const cs = await db.all('SELECT id,loja,codigo,descr,tipo,valor,teto,minimo,primeiro,fim FROM cupons WHERE ativo=1 AND (fim IS NULL OR fim>?)', [t]);
     ls.forEach(l => { l.cupom = cs.find(c => c.loja === l.id)?.descr || null; });
     ls.sort((a, b) => b.aberta - a.aberta || (b.nota || 0) - (a.nota || 0));
-    const vendidos = (await db.all("SELECT i.*,l.nome loja_nome,SUM(pi.qtd) q FROM pedido_itens pi JOIN pedidos p ON p.id=pi.pedido JOIN itens i ON i.id=pi.item JOIN lojas l ON l.id=i.loja WHERE p.status='entregue' AND p.criado>? AND i.ativo=1 AND i.excluido=0 AND l.status='ativa' GROUP BY i.id,l.nome ORDER BY q DESC LIMIT 8", [t - 30 * DIA])).map(i => pubItem(i));
+    const vendidos = (await db.all("SELECT i.*,l.nome loja_nome,SUM(pi.qtd) q FROM pedido_itens pi JOIN pedidos p ON p.id=pi.pedido JOIN itens i ON i.id=pi.item JOIN lojas l ON l.id=i.loja WHERE p.status='entregue' AND p.criado>? AND i.ativo=1 AND i.excluido=0 AND l.status='ativa' AND l.demo=0 GROUP BY i.id,l.nome ORDER BY q DESC LIMIT 8", [t - 30 * DIA])).map(i => pubItem(i));
     return { lojas: ls, cupons: cs.filter(c => !c.loja), vendidos, categorias: CATEGORIAS };
   });
+  rota('GET', '/demo', 0, async () => ({ lojas: await Promise.all((await db.all("SELECT * FROM lojas WHERE status='ativa' AND demo=1 ORDER BY id")).map(pubLoja)) }));
   rota('POST', '/busca', 0, async ({ b }) => {
     const sem = s => String(s || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase(), q = sem(txt(b.q, 60)).trim(); if (q.length < 2) return { lojas: [], itens: [] };
     const ps = q.split(/\s+/), tem = s => { const t = sem(s); return ps.every(p => t.includes(p)); };
-    const ativas = await db.all("SELECT * FROM lojas WHERE status='ativa'");
-    const itens = (await db.all("SELECT i.*,l.nome loja_nome FROM itens i JOIN lojas l ON l.id=i.loja WHERE l.status='ativa' AND i.ativo=1 AND i.excluido=0")).filter(i => tem(i.nome + ' ' + i.descr + ' ' + i.secao));
+    const ativas = await db.all("SELECT * FROM lojas WHERE status='ativa' AND demo=0");
+    const itens = (await db.all("SELECT i.*,l.nome loja_nome FROM itens i JOIN lojas l ON l.id=i.loja WHERE l.status='ativa' AND l.demo=0 AND i.ativo=1 AND i.excluido=0")).filter(i => tem(i.nome + ' ' + i.descr + ' ' + i.secao));
     const comItem = new Set(itens.map(i => i.loja)), pelaLoja = ativas.filter(l => tem(l.nome + ' ' + l.cat + ' ' + l.descr)), ids = new Set(pelaLoja.map(l => l.id));
     return { lojas: await Promise.all([...pelaLoja, ...ativas.filter(l => comItem.has(l.id) && !ids.has(l.id))].slice(0, 20).map(pubLoja)), itens: itens.slice(0, 40).map(i => pubItem(i)) }; });
   rota('GET', '/lojas/:id', 0, async ({ p }) => {
