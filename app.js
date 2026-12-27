@@ -1,9 +1,11 @@
 import { S, T, A, F, M, $, api, pintar, ir, aba, voltar, fechar, avisar, atual, tema, guardar, pilha } from './base.js';
 import './cliente.js'; import './gestao.js'; import './avisos.js';
 Object.assign(A, { ir: ({ t, a, ...p }) => ir(t, p), aba: d => aba(d.t), voltar, fechar, recarregar: () => pintar() });
-const roda = async (f, el) => { if (el?.dataset.oc) return; if (el) el.dataset.oc = 1; try { await f(); } catch (e) { avisar(e.message); if (e instanceof TypeError || e instanceof ReferenceError) console.error(e); } finally { if (el) delete el.dataset.oc; } };
+// Bolinha girando no botão enquanto o app espera (só aparece se demorar um instante)
+const girar = b => { if (!b) return () => {}; const t = setTimeout(() => { if (getComputedStyle(b).position === 'static') b.classList.add('rel'); b.classList.add('girando'); b.setAttribute('aria-busy', 'true'); }, 120); return () => { clearTimeout(t); b.classList.remove('girando', 'rel'); b.removeAttribute('aria-busy'); }; };
+const roda = async (f, el, botao = el) => { if (el?.dataset.oc) return; if (el) el.dataset.oc = 1; const parar = girar(botao?.closest('button')); try { await f(); } catch (e) { avisar(e.message); if (e instanceof TypeError || e instanceof ReferenceError) console.error(e); } finally { parar(); if (el) delete el.dataset.oc; } };
 document.addEventListener('click', e => { if (e.target.id === 'folha') return fechar(); const el = e.target.closest('[data-a]'); if (el && !el.disabled) roda(() => A[el.dataset.a](el.dataset, el), el); });
-document.addEventListener('submit', e => { e.preventDefault(); const f = e.target; roda(() => F[f.dataset.f](Object.fromEntries(new FormData(f)), f), f); });
+document.addEventListener('submit', e => { e.preventDefault(); const f = e.target; roda(() => F[f.dataset.f](Object.fromEntries(new FormData(f)), f), f, e.submitter || f.querySelector('button:not([type=button])')); });
 document.addEventListener('change', e => { const m = e.target.dataset?.m; if (m) roda(() => M[m](e.target)); });
 document.addEventListener('input', e => { const i = e.target.dataset?.i; if (i) A['i_' + i](e.target); });
 document.addEventListener('keydown', e => { if (e.key === 'Escape') fechar(); });

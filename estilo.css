@@ -80,3 +80,8 @@ button{transition:transform .12s ease-out}button:active:not(:disabled){transform
 
 /* aviso de vencimento */
 .acerto{display:flex;gap:12px;align-items:center;width:100%;background:#ffd60a;color:#241c00;border-radius:16px;padding:14px 16px;margin-bottom:14px}.acerto b,.acerto small{display:block}.acerto small{color:#4a3b00}.acerto .v{text-align:right;flex:none}.acerto .v b{font:800 22px "Bricolage Grotesque",sans-serif}
+
+.girando{pointer-events:none}.girando.rel{position:relative}.girando>*{opacity:.3}
+.girando::after{content:'';position:absolute;top:50%;left:50%;width:22px;height:22px;margin:-11px 0 0 -11px;border-radius:50%;border:3px solid var(--p);border-right-color:transparent;box-sizing:border-box;animation:gira .7s linear infinite}
+.bt.girando{color:transparent}.bt.girando::after{border-color:var(--sobre);border-right-color:transparent}.bt.b2.girando::after{border-color:var(--t);border-right-color:transparent}
+@keyframes gira{to{transform:rotate(360deg)}}
