@@ -1,0 +1,378 @@
+// Regras do Faminto. Usa um banco com {all,get,run,tx} e serve tanto o servidor quanto a versão de teste.
+import { ESQUEMA, CONFIG } from './esquema.js';
+import { pixCopiaCola } from './pix.js';
+
+export class Erro extends Error { constructor(status, msg) { super(msg); this.status = status; } }
+const nao = (s, m) => { throw new Erro(s, m); };
+export const FUSO = -3 * 3600e3, DIA = 864e5;
+const J = (s, d) => { try { return JSON.parse(s) ?? d; } catch { return d; } };
+const txt = (v, n = 200) => String(v ?? '').trim().slice(0, n);
+const obrig = (v, nome, n) => txt(v, n) || nao(400, `Preencha: ${nome}.`);
+const int = (v, min = 0, max = 1e8) => { const n = Math.round(Number(v)); return Number.isFinite(n) ? Math.min(max, Math.max(min, n)) : min; };
+const intOu = (v, ...a) => (v === null || v === undefined || v === '' ? null : int(v, ...a));
+const foto = v => { v = txt(v, 60); return /^(arte:[a-z]+|[a-f0-9]{16,40})$/.test(v) ? v : null; };
+const bool = v => (v ? 1 : 0);
+export const CATEGORIAS = ['Lanches', 'Pizza', 'Marmitas', 'Japonesa', 'Açaí', 'Doces', 'Salgados', 'Bebidas', 'Saudável', 'Mercado', 'Outros'];
+const PAGS = ['pix', 'cartao', 'dinheiro'];
+
+export function lojaAberta(l, agora) {
+  if (l.pausada || l.status !== 'ativa') return false;
+  const h = J(l.horarios, []), d = new Date(agora + FUSO), dia = d.getUTCDay(), m = d.getUTCHours() * 60 + d.getUTCMinutes();
+  const min = s => { const [a, b] = s.split(':'); return +a * 60 + +b; };
+  const hoje = h[dia], ontem = h[(dia + 6) % 7];
+  if (hoje) { const a = min(hoje.a), f = min(hoje.f); if (f > a ? m >= a && m < f : m >= a) return true; }
+  if (ontem) { const a = min(ontem.a), f = min(ontem.f); if (f <= a && m < f) return true; }
+  return false;
+}
+
+// Intervalo [ini,fim) do dia, semana (seg-dom), mês ou ano que contém a data, com deslocamento
+export function intervalo(periodo, ref, agora, desloca = 0) {
+  const base = /^\d{4}-\d{2}-\d{2}$/.test(ref || '') ? Date.parse(ref + 'T00:00:00Z') : agora + FUSO;
+  if (!Number.isFinite(base)) nao(400, 'Data inválida.');
+  const d = new Date(base), y = d.getUTCFullYear(), m = d.getUTCMonth(), dd = d.getUTCDate();
+  let a, b;
+  if (periodo === 'ano') { a = Date.UTC(y + desloca, 0); b = Date.UTC(y + desloca + 1, 0); }
+  else if (periodo === 'mes') { a = Date.UTC(y, m + desloca); b = Date.UTC(y, m + desloca + 1); }
+  else if (periodo === 'semana') { a = Date.UTC(y, m, dd - ((d.getUTCDay() + 6) % 7) + 7 * desloca); b = a + 7 * DIA; }
+  else { a = Date.UTC(y, m, dd + desloca); b = a + DIA; }
+  return [a - FUSO, b - FUSO];
+}
+
+export function criarApi(db, env) {
+  db.exec(ESQUEMA);
+  for (const col of ['nota_pedido', 'nota_entrega']) { try { db.exec(`ALTER TABLE avaliacoes ADD COLUMN ${col} INTEGER`); } catch {} } // bancos já criados
+  const agora = () => (env.agora ? env.agora() : Date.now());
+  const cfg = () => { const c = { ...CONFIG }; for (const r of db.all('SELECT * FROM config')) c[r.chave] = J(r.valor, c[r.chave]); return c; };
+  // acerto mensal da comissão: só cobra a partir do mês em que o controle começou
+  const mesDe = t => new Date(t - 108e5).toISOString().slice(0, 7);
+  db.run("INSERT OR IGNORE INTO config VALUES('cobrar_desde',?)", [JSON.stringify(mesDe(agora()))]);
+  const acerto = loja => {
+    const c = cfg(), hoje = Math.floor((agora() - 108e5) / 864e5);
+    const meses = db.all("SELECT strftime('%Y-%m',criado/1000-10800,'unixepoch') mes, SUM(comissao-desc_plat-desc_pontos) valor FROM pedidos WHERE loja=? AND status='entregue' GROUP BY mes ORDER BY mes", [loja]);
+    const m = meses.find(x => x.mes >= c.cobrar_desde && x.valor > 0 && !db.get('SELECT 1 x FROM acertos WHERE loja=? AND mes=?', [loja, x.mes]));
+    if (!m) return null; const [y, mm] = m.mes.split('-').map(Number), vence = Date.UTC(y, mm, c.venc_dia, 12), dias = Math.floor(vence / 864e5) - hoje;
+    return { mes: m.mes, valor: m.valor, vence, dias, fechado: m.mes < mesDe(agora()), avisar: dias <= c.venc_aviso };
+  };
+  const rotas = [], rota = (metodo, cam, nivel, fn) => rotas.push({ metodo, nivel, fn, re: new RegExp('^' + cam.replace(/:(\w+)/g, '(?<$1>[\\w-]+)') + '$') });
+  const tentativas = new Map();
+  const freio = (ch, max, seg) => {
+    const t = agora(); if (tentativas.size > 5000) for (const [k, x] of tentativas) if (x.ate < t) tentativas.delete(k);
+    const v = tentativas.get(ch);
+    if (!v || v.ate < t) { tentativas.set(ch, { n: 1, ate: t + seg * 1e3 }); return; }
+    if (++v.n > max) nao(429, 'Muitas tentativas. Aguarde alguns minutos.');
+  };
+
+  // ---------- apoio ----------
+  const nivelDe = id => {
+    const c = cfg(), gasto = db.get("SELECT COALESCE(SUM(total),0) v FROM pedidos WHERE usuario=? AND status='entregue' AND criado>?", [id, agora() - 365 * DIA]).v;
+    const ns = [...c.niveis].sort((a, b) => a.min - b.min); let i = 0; ns.forEach((n, k) => { if (gasto >= n.min) i = k; });
+    return { ...ns[i], gasto, proximo: ns[i + 1] || null };
+  };
+  const faixaDe = loja => {
+    const v = db.get("SELECT COALESCE(SUM(sub-desc_loja),0) v FROM pedidos WHERE loja=? AND status='entregue' AND criado>?", [loja, agora() - 30 * DIA]).v;
+    const fs = [...cfg().faixas].sort((a, b) => a.min - b.min); let i = 0; fs.forEach((n, k) => { if (v >= n.min) i = k; });
+    return { ...fs[i], vendas30: v, proxima: fs[i + 1] || null };
+  };
+  const eu = u => {
+    const { senha, prefs, ...r } = u;
+    return { ...r, prefs: J(prefs, []), nivel: nivelDe(u.id), ponto_vale: cfg().ponto_vale, enderecos: db.all('SELECT * FROM enderecos WHERE usuario=? ORDER BY id DESC', [u.id]),
+      favoritos: db.all('SELECT loja FROM favoritos WHERE usuario=?', [u.id]).map(x => x.loja), lojas: db.all('SELECT id,nome,status,logo FROM lojas WHERE dono=?', [u.id]) };
+  };
+  const pubLoja = l => {
+    const a = db.get('SELECT AVG(nota) m, COUNT(*) n FROM avaliacoes WHERE loja=?', [l.id]);
+    const { dono, pix_chave, pix_nome, pix_cidade, ...r } = l;
+    return { ...r, horarios: J(l.horarios, []), nota: a.m, avaliacoes: a.n, aberta: lojaAberta(l, agora()), tem_pix: !!pix_chave };
+  };
+  const pubItem = (i, comCusto) => { const { custo, excluido, ...r } = i; r.grupos = J(i.grupos, []); if (comCusto) r.custo = custo; else r.grupos.forEach(g => g.ops.forEach(o => delete o.custo)); return r; };
+  const minhaLoja = (u, id) => { const l = db.get('SELECT * FROM lojas WHERE id=?', [id]); if (!l || (l.dono !== u.id && !u.admin)) nao(404, 'Loja não encontrada.'); return l; };
+  const pontua = (u, pts, motivo, ped) => { if (!pts) return; db.run('UPDATE usuarios SET pontos=pontos+? WHERE id=?', [pts, u]); db.run('INSERT INTO pontos_mov(usuario,pedido,pts,motivo,criado) VALUES(?,?,?,?,?)', [u, ped ?? null, pts, motivo, agora()]); };
+  const verPedido = (p, lado) => {
+    const l = db.get('SELECT * FROM lojas WHERE id=?', [p.loja]);
+    const r = { ...p, endereco: J(p.endereco, null), historico: J(p.historico, []), itens: db.all('SELECT * FROM pedido_itens WHERE pedido=?', [p.id]).map(i => ({ ...i, ops: J(i.ops, []), sel: J(i.sel, []) })),
+      loja_nome: l.nome, loja_logo: l.logo, loja_tel: l.tel, loja_end: l.endereco, tmin: l.tmin, tmax: l.tmax, avaliacao: db.get('SELECT nota,nota_pedido,nota_entrega,texto,resposta FROM avaliacoes WHERE pedido=?', [p.id]) || null,
+      mensagens: db.all('SELECT id,de,texto,criado FROM mensagens WHERE pedido=? ORDER BY id', [p.id]) };
+    if (lado === 'cliente') {
+      delete r.custo; delete r.comissao; delete r.com_pct; r.itens.forEach(i => delete i.custo);
+      if (p.pag === 'pix' && !p.pago && p.status !== 'cancelado' && l.pix_chave) r.pix = pixCopiaCola({ chave: l.pix_chave, nome: l.pix_nome || l.nome, cidade: l.pix_cidade, centavos: p.total, txid: 'FAMINTO' + p.id });
+    }
+    return r;
+  };
+
+  // ---------- conta ----------
+  const sessao = u => { const t = env.token(); db.run('INSERT INTO sessoes VALUES(?,?,?)', [env.sha(t), u.id, agora() + 60 * DIA]); return { token: t, eu: eu(u) }; };
+  const emailOk = e => { e = txt(e, 120).toLowerCase(); return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(e) ? e : nao(400, 'E-mail inválido.'); };
+  const senhaOk = s => (typeof s === 'string' && s.length >= 8 && s.length <= 200 ? s : nao(400, 'A senha precisa ter pelo menos 8 caracteres.'));
+  rota('POST', '/cadastro', 0, ({ b, ip }) => {
+    freio('cad' + ip, 20, 3600);
+    const email = emailOk(b.email), nome = obrig(b.nome, 'nome', 80), tel = obrig(b.tel, 'telefone', 20); senhaOk(b.senha);
+    if (db.get('SELECT 1 x FROM usuarios WHERE email=?', [email])) nao(409, 'Este e-mail já tem conta. Faça login.');
+    const u = db.get('INSERT INTO usuarios(nome,email,tel,senha,criado) VALUES(?,?,?,?,?) RETURNING *', [nome, email, tel, env.hash(b.senha), agora()]);
+    return sessao(u);
+  });
+  rota('POST', '/login', 0, ({ b, ip }) => {
+    const email = txt(b.email, 120).toLowerCase(); freio('log' + ip, 30, 900); freio('log' + email, 10, 900);
+    const u = db.get('SELECT * FROM usuarios WHERE email=?', [email]);
+    if (!u || !env.confere(String(b.senha ?? '').slice(0, 200), u.senha)) nao(401, 'E-mail ou senha incorretos.');
+    tentativas.delete('log' + email); return sessao(u);
+  });
+  rota('POST', '/sair', 1, ({ token }) => { db.run('DELETE FROM sessoes WHERE hash=?', [env.sha(token)]); return {}; });
+  rota('GET', '/eu', 1, ({ u }) => eu(u));
+  rota('PUT', '/eu', 1, ({ u, b }) => {
+    const prefs = (Array.isArray(b.prefs) ? b.prefs : []).slice(0, 12).map(x => txt(x, 30));
+    db.run('UPDATE usuarios SET nome=?,tel=?,foto=?,nasc=?,tema=?,cor=?,prefs=? WHERE id=?', [obrig(b.nome, 'nome', 80), txt(b.tel, 20), foto(b.foto), txt(b.nasc, 10) || null,
+      ['auto', 'claro', 'escuro'].includes(b.tema) ? b.tema : 'auto', ['tomate', 'uva', 'folha', 'mar'].includes(b.cor) ? b.cor : 'tomate', JSON.stringify(prefs), u.id]);
+    return eu(db.get('SELECT * FROM usuarios WHERE id=?', [u.id]));
+  });
+  rota('PUT', '/eu/senha', 1, ({ u, b, token }) => {
+    freio('sen' + u.id, 8, 900); if (!env.confere(String(b.atual ?? ''), u.senha)) nao(400, 'Senha atual incorreta.');
+    db.run('UPDATE usuarios SET senha=? WHERE id=?', [env.hash(senhaOk(b.nova)), u.id]); db.run('DELETE FROM sessoes WHERE usuario=? AND hash<>?', [u.id, env.sha(token)]); return {};
+  });
+  rota('POST', '/eu/excluir', 1, ({ u, b }) => {
+    freio('sen' + u.id, 8, 900); if (!env.confere(String(b.senha ?? ''), u.senha)) nao(400, 'Senha incorreta.');
+    if (u.admin) nao(400, 'A conta do dono não pode ser excluída por aqui.');
+    if (db.get("SELECT 1 x FROM pedidos p LEFT JOIN lojas l ON l.id=p.loja WHERE (p.usuario=? OR l.dono=?) AND p.status NOT IN('entregue','cancelado')", [u.id, u.id])) nao(400, 'Há pedidos em andamento. Tente depois.');
+    // Os pedidos ficam sem dados pessoais, porque a loja precisa do histórico de vendas
+    db.run("UPDATE pedidos SET nome='Conta excluída',tel=NULL,endereco=NULL,obs=NULL WHERE usuario=?", [u.id]);
+    db.run('DELETE FROM mensagens WHERE pedido IN(SELECT id FROM pedidos WHERE usuario=?)', [u.id]); db.run('UPDATE pedido_itens SET obs=NULL WHERE pedido IN(SELECT id FROM pedidos WHERE usuario=?)', [u.id]);
+    for (const t of ['sessoes', 'enderecos', 'favoritos', 'pontos_mov']) db.run(`DELETE FROM ${t} WHERE usuario=?`, [u.id]);
+    if (u.foto) db.run('DELETE FROM fotos WHERE id=? AND usuario=?', [u.foto, u.id]);
+    db.run("UPDATE lojas SET status='bloqueada',tel=NULL,pix_chave=NULL,pix_nome=NULL WHERE dono=?", [u.id]);
+    db.run("UPDATE usuarios SET nome='Conta excluída',email=?,tel=NULL,foto=NULL,nasc=NULL,prefs='[]',pontos=0,senha='x' WHERE id=?", ['excluida-' + u.id + '@invalido', u.id]);
+    return {};
+  });
+  rota('POST', '/enderecos', 1, ({ u, b }) => {
+    const v = [txt(b.apelido, 30) || 'Casa', obrig(b.rua, 'rua', 120), obrig(b.numero, 'número', 15), obrig(b.bairro, 'bairro', 60), obrig(b.cidade, 'cidade', 60), txt(b.compl, 80), txt(b.ref, 120)];
+    if (b.id) db.run('UPDATE enderecos SET apelido=?,rua=?,numero=?,bairro=?,cidade=?,compl=?,ref=? WHERE id=? AND usuario=?', [...v, b.id, u.id]);
+    else { if (db.get('SELECT COUNT(*) n FROM enderecos WHERE usuario=?', [u.id]).n >= 15) nao(400, 'Limite de 15 endereços.'); db.run('INSERT INTO enderecos(apelido,rua,numero,bairro,cidade,compl,ref,usuario) VALUES(?,?,?,?,?,?,?,?)', [...v, u.id]); }
+    return eu(u);
+  });
+  rota('DELETE', '/enderecos/:id', 1, ({ u, p }) => { db.run('DELETE FROM enderecos WHERE id=? AND usuario=?', [p.id, u.id]); return eu(u); });
+  rota('POST', '/favoritos/:id', 1, ({ u, p }) => {
+    if (db.get('SELECT 1 x FROM favoritos WHERE usuario=? AND loja=?', [u.id, p.id])) db.run('DELETE FROM favoritos WHERE usuario=? AND loja=?', [u.id, p.id]);
+    else if (db.get('SELECT 1 x FROM lojas WHERE id=?', [p.id])) db.run('INSERT INTO favoritos VALUES(?,?)', [u.id, p.id]);
+    return eu(u);
+  });
+  rota('GET', '/pontos', 1, ({ u }) => { const c = cfg(); return { saldo: u.pontos, vale: c.ponto_vale, por_real: c.pontos_por_real, max_pct: c.pontos_max_pct, nivel: nivelDe(u.id), niveis: c.niveis, mov: db.all('SELECT * FROM pontos_mov WHERE usuario=? ORDER BY id DESC LIMIT 60', [u.id]) }; });
+  rota('POST', '/fotos', 1, ({ u, b }) => {
+    freio('foto' + u.id, 200, 3600);
+    if (typeof b.dados !== 'string' || b.dados.length > 9e5 || !/^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/]+=*$/.test(b.dados)) nao(400, 'Foto inválida ou muito grande.');
+    const id = env.token().slice(0, 24); db.run('INSERT INTO fotos VALUES(?,?,?)', [id, u.id, b.dados]); return { id };
+  });
+
+  // ---------- vitrine ----------
+  rota('GET', '/lojas', 0, () => {
+    const ls = db.all("SELECT * FROM lojas WHERE status='ativa'").map(pubLoja), t = agora();
+    const cs = db.all('SELECT id,loja,codigo,descr,tipo,valor,teto,minimo,primeiro,fim FROM cupons WHERE ativo=1 AND (fim IS NULL OR fim>?)', [t]);
+    ls.forEach(l => { l.cupom = cs.find(c => c.loja === l.id)?.descr || null; });
+    ls.sort((a, b) => b.aberta - a.aberta || (b.nota || 0) - (a.nota || 0));
+    const vendidos = db.all("SELECT i.*,l.nome loja_nome,SUM(pi.qtd) q FROM pedido_itens pi JOIN pedidos p ON p.id=pi.pedido JOIN itens i ON i.id=pi.item JOIN lojas l ON l.id=i.loja WHERE p.status='entregue' AND p.criado>? AND i.ativo=1 AND i.excluido=0 AND l.status='ativa' GROUP BY i.id ORDER BY q DESC LIMIT 8", [t - 30 * DIA]).map(i => pubItem(i));
+    return { lojas: ls, cupons: cs.filter(c => !c.loja), vendidos, categorias: CATEGORIAS };
+  });
+  rota('POST', '/busca', 0, ({ b }) => {
+    const sem = s => String(s || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase(), q = sem(txt(b.q, 60)).trim(); if (q.length < 2) return { lojas: [], itens: [] };
+    const ps = q.split(/\s+/), tem = s => { const t = sem(s); return ps.every(p => t.includes(p)); };
+    const ativas = db.all("SELECT * FROM lojas WHERE status='ativa'");
+    const itens = db.all("SELECT i.*,l.nome loja_nome FROM itens i JOIN lojas l ON l.id=i.loja WHERE l.status='ativa' AND i.ativo=1 AND i.excluido=0").filter(i => tem(i.nome + ' ' + i.descr + ' ' + i.secao));
+    const comItem = new Set(itens.map(i => i.loja)), pelaLoja = ativas.filter(l => tem(l.nome + ' ' + l.cat + ' ' + l.descr)), ids = new Set(pelaLoja.map(l => l.id));
+    return { lojas: [...pelaLoja, ...ativas.filter(l => comItem.has(l.id) && !ids.has(l.id))].slice(0, 20).map(pubLoja), itens: itens.slice(0, 40).map(i => pubItem(i)) }; });
+  rota('GET', '/lojas/:id', 0, ({ p }) => {
+    const l = db.get("SELECT * FROM lojas WHERE id=? AND status='ativa'", [p.id]) || nao(404, 'Loja não encontrada.');
+    return { ...pubLoja(l), itens: db.all('SELECT * FROM itens WHERE loja=? AND ativo=1 AND excluido=0 ORDER BY id', [l.id]).map(i => pubItem(i)),
+      cupons: db.all('SELECT codigo,descr,minimo FROM cupons WHERE loja=? AND ativo=1 AND (fim IS NULL OR fim>?)', [l.id, agora()]),
+      coment: db.all('SELECT a.nota,a.texto,a.resposta,a.criado,u.nome FROM avaliacoes a JOIN usuarios u ON u.id=a.usuario WHERE a.loja=? ORDER BY a.criado DESC LIMIT 30', [l.id]).map(a => ({ ...a, nome: a.nome.split(' ')[0] })) };
+  });
+
+  // ---------- pedido ----------
+  function cotar(u, b) {
+    const l = db.get("SELECT * FROM lojas WHERE id=? AND status='ativa'", [int(b.loja)]) || nao(404, 'Loja não encontrada.');
+    const pedidos = Array.isArray(b.itens) ? b.itens : []; if (!pedidos.length || pedidos.length > 60) nao(400, 'Seu carrinho está vazio.');
+    let sub = 0, custo = 0;
+    const linhas = pedidos.map(x => {
+      const i = db.get('SELECT * FROM itens WHERE id=? AND loja=? AND ativo=1 AND excluido=0', [int(x.id), l.id]) || nao(409, `Um item do carrinho ficou indisponível${x.nome ? ': ' + txt(x.nome, 60) : ''}. Remova para continuar.`);
+      const sel = Array.isArray(x.sel) ? x.sel : [], ops = []; let unit = i.preco, cu = i.custo;
+      J(i.grupos, []).forEach((g, gi) => {
+        const m = [...new Set((Array.isArray(sel[gi]) ? sel[gi] : []).map(Number))].filter(k => g.ops[k]);
+        if (m.length < g.min || m.length > g.max) nao(409, `Em "${i.nome}", revise a escolha de "${g.nome}".`);
+        m.forEach(k => { const o = g.ops[k]; ops.push(o.nome); unit += o.preco; if (cu !== null) cu = o.custo == null && o.preco > 0 ? null : cu + (o.custo || 0); });
+      });
+      const qtd = int(x.qtd, 1, 99); sub += unit * qtd; custo = custo === null || cu === null ? null : custo + cu * qtd;
+      return { item: i.id, nome: i.nome, qtd, unit, custo: cu, ops, sel, obs: txt(x.obs, 200) };
+    });
+    const tipo = b.tipo === 'retirada' ? 'retirada' : 'entrega'; if (!l[tipo]) nao(400, tipo === 'entrega' ? 'Esta loja só atende retirada.' : 'Esta loja não faz retirada.');
+    const taxa = tipo === 'retirada' || (l.gratis_acima !== null && sub >= l.gratis_acima) ? 0 : l.taxa;
+    let desc_loja = 0, desc_plat = 0, descItens = 0, cupom = null, cupomErro = null; const cod = txt(b.cupom, 30).toUpperCase();
+    if (cod) {
+      const c = db.get('SELECT * FROM cupons WHERE codigo=? AND ativo=1 AND (loja=? OR loja IS NULL) ORDER BY loja IS NULL', [cod, l.id]), real = v => 'R$ ' + (v / 100).toFixed(2).replace('.', ',');
+      const usos = (q, ...a) => db.get(`SELECT COUNT(*) n FROM pedidos WHERE status<>'cancelado' AND ${q}`, a).n;
+      cupomErro = !c ? 'Cupom não encontrado.' : c.fim && c.fim < agora() ? 'Cupom vencido.' : sub < c.minimo ? `Cupom válido a partir de ${real(c.minimo)}.`
+        : c.limite && usos('cupom=?', c.id) >= c.limite ? 'Cupom esgotado.' : c.por_usuario && usos('cupom=? AND usuario=?', c.id, u.id) >= c.por_usuario ? 'Você já usou este cupom.'
+        : c.primeiro && usos('usuario=?', u.id) ? 'Cupom só para o primeiro pedido.' : c.tipo === 'frete' && !taxa ? 'Este pedido já está sem taxa de entrega.' : null;
+      if (!cupomErro) {
+        let d = c.tipo === 'pct' ? Math.floor(sub * c.valor / 100) : c.tipo === 'valor' ? c.valor : taxa; if (c.teto) d = Math.min(d, c.teto);
+        if (c.tipo !== 'frete') { d = Math.min(d, sub); descItens = d; }
+        if (c.loja) desc_loja = d; else desc_plat = d; cupom = c;
+      }
+    }
+    const c = cfg(), maxC = Math.floor((sub - descItens) * c.pontos_max_pct / 100), usaveis = Math.max(0, Math.min(u.pontos, Math.floor(maxC / c.ponto_vale)));
+    const pts_usados = b.pontos ? usaveis : 0, desc_pontos = pts_usados * c.ponto_vale;
+    const total = sub + taxa - desc_loja - desc_plat - desc_pontos, fx = faixaDe(l.id);
+    // Cupom de frete da loja reduz a taxa, não o valor dos itens
+    const baseCom = sub - (cupom?.loja && cupom.tipo !== 'frete' ? desc_loja : 0);
+    return { l, linhas, sub, taxa, desc_loja, desc_plat, desc_pontos, pts_usados, usaveis, usaveis_valor: usaveis * c.ponto_vale, total, custo, cupom, cupomErro, tipo, com_pct: fx.pct,
+      comissao: Math.round(baseCom * fx.pct / 100), pts_ganhos: Math.floor((sub - descItens - desc_pontos) / 100 * c.pontos_por_real * nivelDe(u.id).mult), falta: Math.max(0, l.minimo - sub) };
+  }
+  rota('POST', '/cotar', 1, ({ u, b }) => { const { l, cupom, custo, comissao, com_pct, linhas, ...r } = cotar(u, b); return { ...r, linhas: linhas.map(({ custo, ...x }) => x), aberta: lojaAberta(l, agora()), entrega: l.entrega, retirada: l.retirada, tem_pix: !!l.pix_chave, tmin: l.tmin, tmax: l.tmax }; });
+  rota('POST', '/pedidos', 1, ({ u, b }) => db.tx(() => {
+    freio('ped' + u.id, 20, 600);
+    const q = cotar(u, b); if (!lojaAberta(q.l, agora())) nao(409, 'A loja está fechada agora.');
+    if (q.falta) nao(400, 'O pedido ainda não atingiu o valor mínimo da loja.'); if (q.cupomErro) nao(409, q.cupomErro);
+    if (b.total !== undefined && int(b.total) !== q.total) nao(409, 'Os preços mudaram. Confira o novo total e confirme de novo.');
+    const pag = PAGS.includes(b.pag) ? b.pag : nao(400, 'Escolha a forma de pagamento.'); if (pag === 'pix' && !q.l.pix_chave) nao(400, 'Esta loja ainda não aceita Pix.');
+    let end = null; if (q.tipo === 'entrega') { end = db.get('SELECT apelido,rua,numero,bairro,cidade,compl,ref FROM enderecos WHERE id=? AND usuario=?', [int(b.endereco), u.id]) || nao(400, 'Escolha o endereço de entrega.'); }
+    const troco = pag === 'dinheiro' ? intOu(b.troco) : null; if (troco && troco < q.total) nao(400, 'O troco precisa ser para um valor maior que o total.');
+    const t = agora();
+    const ped = db.get('INSERT INTO pedidos(usuario,loja,status,tipo,nome,tel,endereco,sub,taxa,desc_loja,desc_plat,desc_pontos,total,cupom,cupom_cod,pts_usados,pts_ganhos,com_pct,comissao,custo,pag,troco,obs,historico,criado) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING *',
+      [u.id, q.l.id, 'novo', q.tipo, u.nome, u.tel, JSON.stringify(end), q.sub, q.taxa, q.desc_loja, q.desc_plat, q.desc_pontos, q.total, q.cupom?.id ?? null, q.cupom?.codigo ?? null, q.pts_usados, q.pts_ganhos, q.com_pct, q.comissao, q.custo, pag, troco, txt(b.obs, 300), JSON.stringify([['novo', t]]), t]);
+    for (const i of q.linhas) db.run('INSERT INTO pedido_itens(pedido,item,nome,qtd,unit,custo,ops,sel,obs) VALUES(?,?,?,?,?,?,?,?,?)', [ped.id, i.item, i.nome, i.qtd, i.unit, i.custo, JSON.stringify(i.ops), JSON.stringify(i.sel), i.obs]);
+    pontua(u.id, -q.pts_usados, 'Usados no pedido', ped.id);
+    return verPedido(ped, 'cliente');
+  }));
+  rota('GET', '/pedidos', 1, ({ u }) => db.all('SELECT * FROM pedidos WHERE usuario=? ORDER BY criado DESC LIMIT 200', [u.id]).map(p => verPedido(p, 'cliente')));
+  const meuPed = (u, id) => db.get('SELECT * FROM pedidos WHERE id=? AND usuario=?', [id, u.id]) || nao(404, 'Pedido não encontrado.');
+  const pedLoja = (u, id) => { const p = db.get('SELECT * FROM pedidos WHERE id=?', [id]) || nao(404, 'Pedido não encontrado.'); minhaLoja(u, p.loja); return p; };
+  rota('GET', '/pedidos/:id', 1, ({ u, p }) => verPedido(meuPed(u, p.id), 'cliente'));
+  function mudar(p, para, motivo) {
+    const h = J(p.historico, []); h.push([para, agora()]);
+    db.run('UPDATE pedidos SET status=?,historico=?,motivo=? WHERE id=?', [para, JSON.stringify(h), motivo || null, p.id]);
+    if (para === 'entregue') { db.run('UPDATE pedidos SET pago=1 WHERE id=?', [p.id]); pontua(p.usuario, p.pts_ganhos, 'Ganhos no pedido', p.id); }
+    if (para === 'cancelado') pontua(p.usuario, p.pts_usados, 'Devolvidos (pedido cancelado)', p.id);
+  }
+  rota('POST', '/pedidos/:id/cancelar', 1, ({ u, p }) => db.tx(() => { const x = meuPed(u, p.id); if (x.status !== 'novo') nao(409, 'A loja já aceitou. Fale com ela pelo chat do pedido.'); mudar(x, 'cancelado', 'Cancelado pelo cliente'); return verPedido(meuPed(u, p.id), 'cliente'); }));
+  rota('POST', '/pedidos/:id/avaliar', 1, ({ u, p, b }) => {
+    const x = meuPed(u, p.id); if (x.status !== 'entregue') nao(400, 'Avalie depois de receber o pedido.');
+    if (db.get('SELECT 1 x FROM avaliacoes WHERE pedido=?', [x.id])) nao(409, 'Você já avaliou este pedido.');
+    db.run('INSERT INTO avaliacoes(pedido,usuario,loja,nota,nota_pedido,nota_entrega,texto,criado) VALUES(?,?,?,?,?,?,?,?)', [x.id, u.id, x.loja, int(b.nota, 1, 5), int(b.nota_pedido, 1, 5), int(b.nota_entrega, 1, 5), txt(b.texto, 500), agora()]); return verPedido(x, 'cliente');
+  });
+  const falar = (x, de, b) => { const id = x.id; if (!['preparo', 'saiu'].includes(x.status)) nao(409, x.status === 'novo' ? 'O chat abre quando a loja confirmar o pedido.' : 'Este pedido foi encerrado. O chat está fechado.'); freio('msg' + id, 60, 600); db.run('INSERT INTO mensagens(pedido,de,texto,criado) VALUES(?,?,?,?)', [id, de, obrig(b.texto, 'mensagem', 500), agora()]); };
+  rota('POST', '/pedidos/:id/mensagem', 1, ({ u, p, b }) => { const x = meuPed(u, p.id); falar(x, 'cliente', b); return verPedido(x, 'cliente'); });
+
+  // ---------- lojista ----------
+  const camposLoja = b => {
+    const h = Array.from({ length: 7 }, (_, i) => { const x = b.horarios?.[i], ok = s => /^([01]\d|2[0-3]):[0-5]\d$/.test(s || ''); return x && ok(x.a) && ok(x.f) ? { a: x.a, f: x.f } : null; });
+    if (!b.entrega && !b.retirada) nao(400, 'Ative entrega, retirada ou as duas.');
+    const tmin = int(b.tmin, 0, 600);
+    return { nome: obrig(b.nome, 'nome da loja', 60), descr: txt(b.descr, 300), cat: CATEGORIAS.includes(b.cat) ? b.cat : 'Outros', logo: foto(b.logo), capa: foto(b.capa), tel: txt(b.tel, 20), endereco: txt(b.endereco, 200),
+      taxa: int(b.taxa), gratis_acima: intOu(b.gratis_acima), minimo: int(b.minimo), tmin, tmax: int(b.tmax, tmin, 600), entrega: bool(b.entrega), retirada: bool(b.retirada), horarios: JSON.stringify(h),
+      pix_chave: txt(b.pix_chave, 77) || null, pix_nome: txt(b.pix_nome, 25) || null, pix_cidade: txt(b.pix_cidade, 15) || null };
+  };
+  rota('POST', '/minhas-lojas', 1, ({ u, b }) => {
+    if (db.get('SELECT COUNT(*) n FROM lojas WHERE dono=?', [u.id]).n >= 10) nao(400, 'Limite de 10 lojas por conta.');
+    const c = camposLoja(b), k = Object.keys(c);
+    const l = db.get(`INSERT INTO lojas(${k},dono,criado) VALUES(${k.map(() => '?')},?,?) RETURNING id`, [...Object.values(c), u.id, agora()]); return { id: l.id, eu: eu(u) };
+  });
+  rota('GET', '/loja/:id', 1, ({ u, p }) => { const l = minhaLoja(u, p.id); return { ...l, horarios: J(l.horarios, []), aberta: lojaAberta(l, agora()), faixa: faixaDe(l.id), faixas: cfg().faixas,
+    itens: db.all('SELECT * FROM itens WHERE loja=? AND excluido=0 ORDER BY secao,id', [l.id]).map(i => pubItem(i, true)), categorias: CATEGORIAS, acerto: acerto(l.id),
+    cupons: db.all("SELECT c.*,(SELECT COUNT(*) FROM pedidos p WHERE p.cupom=c.id AND p.status<>'cancelado') usos FROM cupons c WHERE loja=? ORDER BY id DESC", [l.id]),
+    avaliacoes: db.all('SELECT a.*,u.nome FROM avaliacoes a JOIN usuarios u ON u.id=a.usuario WHERE a.loja=? ORDER BY a.criado DESC LIMIT 100', [l.id]) }; });
+  rota('PUT', '/loja/:id', 1, ({ u, p, b }) => { const l = minhaLoja(u, p.id), c = camposLoja(b); db.run(`UPDATE lojas SET ${Object.keys(c).map(k => k + '=?')} WHERE id=?`, [...Object.values(c), l.id]); return {}; });
+  rota('POST', '/loja/:id/pausar', 1, ({ u, p }) => { const l = minhaLoja(u, p.id); db.run('UPDATE lojas SET pausada=1-pausada WHERE id=?', [l.id]); return {}; });
+  rota('POST', '/loja/:id/itens', 1, ({ u, p, b }) => {
+    const l = minhaLoja(u, p.id);
+    const grupos = (Array.isArray(b.grupos) ? b.grupos : []).slice(0, 15).map(g => { const ops = (g.ops || []).slice(0, 40).map(o => ({ nome: txt(o.nome, 60), preco: int(o.preco), custo: intOu(o.custo) })).filter(o => o.nome);
+      const max = int(g.max, 1, Math.max(1, ops.length)); return { nome: txt(g.nome, 60) || 'Opções', min: int(g.min, 0, max), max, ops }; }).filter(g => g.ops.length);
+    const preco = int(b.preco); if (preco < 1) nao(400, 'Informe o preço de venda.'); const de = intOu(b.preco_de);
+    const v = [txt(b.secao, 40) || 'Cardápio', obrig(b.nome, 'nome do item', 80), txt(b.descr, 500), int(b.serve, 1, 50), preco, de && de > preco ? de : null, intOu(b.custo), foto(b.foto), JSON.stringify(grupos), bool(b.ativo)];
+    if (b.id) db.run('UPDATE itens SET secao=?,nome=?,descr=?,serve=?,preco=?,preco_de=?,custo=?,foto=?,grupos=?,ativo=? WHERE id=? AND loja=?', [...v, int(b.id), l.id]);
+    else db.run('INSERT INTO itens(secao,nome,descr,serve,preco,preco_de,custo,foto,grupos,ativo,loja) VALUES(?,?,?,?,?,?,?,?,?,?,?)', [...v, l.id]);
+    return {};
+  });
+  rota('POST', '/loja/:id/itens/:item/ativo', 1, ({ u, p }) => { db.run('UPDATE itens SET ativo=1-ativo WHERE id=? AND loja=?', [p.item, minhaLoja(u, p.id).id]); return {}; });
+  rota('DELETE', '/loja/:id/itens/:item', 1, ({ u, p }) => { db.run('UPDATE itens SET excluido=1 WHERE id=? AND loja=?', [p.item, minhaLoja(u, p.id).id]); return {}; });
+  const salvarCupom = (loja, b) => {
+    const cod = obrig(b.codigo, 'código', 20).toUpperCase().replace(/\s/g, ''), tipo = ['pct', 'valor', 'frete'].includes(b.tipo) ? b.tipo : 'pct', valor = tipo === 'pct' ? int(b.valor, 1, 100) : int(b.valor);
+    if (tipo === 'valor' && !valor) nao(400, 'Informe o valor do desconto.');
+    if (db.get('SELECT 1 x FROM cupons WHERE codigo=? AND COALESCE(loja,0)=?', [cod, loja || 0])) nao(409, 'Já existe um cupom com esse código.');
+    const d = tipo === 'pct' ? `${valor}% de desconto` : tipo === 'valor' ? `R$ ${(valor / 100).toFixed(2).replace('.', ',')} de desconto` : 'Entrega grátis';
+    const fim = /^\d{4}-\d{2}-\d{2}$/.test(b.fim || '') ? Date.parse(b.fim + 'T00:00:00Z') - FUSO + DIA : null;
+    db.run('INSERT INTO cupons(loja,codigo,descr,tipo,valor,teto,minimo,limite,por_usuario,primeiro,fim) VALUES(?,?,?,?,?,?,?,?,?,?,?)', [loja, cod, d, tipo, valor, intOu(b.teto) || null, int(b.minimo), intOu(b.limite) || null, int(b.por_usuario ?? 1, 0, 999), bool(b.primeiro), fim]);
+    return {};
+  };
+  rota('POST', '/loja/:id/cupons', 1, ({ u, p, b }) => salvarCupom(minhaLoja(u, p.id).id, b));
+  rota('POST', '/loja/:id/cupons/:c/ativo', 1, ({ u, p }) => { db.run('UPDATE cupons SET ativo=1-ativo WHERE id=? AND loja=?', [p.c, minhaLoja(u, p.id).id]); return {}; });
+  rota('POST', '/loja/:id/responder/:ped', 1, ({ u, p, b }) => { db.run('UPDATE avaliacoes SET resposta=? WHERE pedido=? AND loja=?', [obrig(b.texto, 'resposta', 500), p.ped, minhaLoja(u, p.id).id]); return {}; });
+  rota('GET', '/loja/:id/pedidos', 1, ({ u, p }) => db.all("SELECT * FROM pedidos WHERE loja=? AND (status NOT IN('entregue','cancelado') OR criado>?) ORDER BY criado DESC", [minhaLoja(u, p.id).id, agora() - DIA]).map(x => verPedido(x, 'loja')));
+  rota('POST', '/loja-pedidos/:id/status', 1, ({ u, p, b }) => db.tx(() => {
+    const x = pedLoja(u, p.id), prox = { novo: 'preparo', preparo: 'saiu', saiu: 'entregue' };
+    if (b.para === 'cancelado') { if (['entregue', 'cancelado'].includes(x.status)) nao(409, 'Este pedido já foi encerrado.'); mudar(x, 'cancelado', obrig(b.motivo, 'motivo do cancelamento', 200)); }
+    else { if (prox[x.status] !== b.para) nao(409, 'O pedido mudou de status. Atualize a tela.'); mudar(x, b.para); }
+    return {};
+  }));
+  rota('POST', '/loja-pedidos/:id/pago', 1, ({ u, p }) => { const x = pedLoja(u, p.id); db.run('UPDATE pedidos SET pago=1 WHERE id=?', [x.id]); return {}; });
+  // mensagens do outro lado nos pedidos com chat aberto (como cliente e como loja)
+  rota('GET', '/avisos', 1, ({ u }) => {
+    const ativos = "p.status IN('preparo','saiu')", msgs = (id, de) => db.all('SELECT id,texto FROM mensagens WHERE pedido=? AND de=? ORDER BY id', [id, de]);
+    const cli = db.all(`SELECT p.id,l.nome com FROM pedidos p JOIN lojas l ON l.id=p.loja WHERE p.usuario=? AND ${ativos} ORDER BY p.id DESC`, [u.id]).map(x => ({ pedido: x.id, como: 'cliente', com: x.com, msgs: msgs(x.id, 'loja') }));
+    const loja = db.all(`SELECT p.id,p.nome com FROM pedidos p JOIN lojas l ON l.id=p.loja WHERE l.dono=? AND ${ativos} ORDER BY p.id DESC`, [u.id]).map(x => ({ pedido: x.id, como: 'loja', com: x.com, msgs: msgs(x.id, 'cliente') }));
+    return [...cli, ...loja.filter(c => c.msgs.length)]; });
+  rota('GET', '/loja-pedidos/:id', 1, ({ u, p }) => verPedido(pedLoja(u, p.id), 'loja'));
+  rota('POST', '/loja-pedidos/:id/mensagem', 1, ({ u, p, b }) => { falar(pedLoja(u, p.id), 'loja', b); return {}; });
+
+  // ---------- relatórios ----------
+  // Lucro só entra em pedidos com custo cadastrado em todos os itens
+  const SOMA = "COUNT(*) pedidos, COALESCE(SUM(sub),0) itens, COALESCE(SUM(taxa),0) taxas, COALESCE(SUM(desc_loja),0) descontos, COALESCE(SUM(sub+taxa-desc_loja),0) vendas, COALESCE(SUM(comissao),0) comissao, COALESCE(SUM(desc_plat+desc_pontos),0) bancado, COALESCE(SUM(custo),0) custo, COALESCE(SUM(CASE WHEN custo IS NOT NULL THEN sub-desc_loja-comissao-custo END),0) lucro, COALESCE(SUM(CASE WHEN custo IS NOT NULL THEN sub-desc_loja END),0) base_lucro, COALESCE(SUM(sub-desc_loja),0) base_total, COUNT(DISTINCT usuario) clientes";
+  function relatorio(loja, periodo, ref) {
+    periodo = ['dia', 'semana', 'mes', 'ano'].includes(periodo) ? periodo : 'dia';
+    const [a, b] = intervalo(periodo, ref, agora()), [a0, b0] = intervalo(periodo, ref, agora(), -1), W = (loja ? 'loja=? AND ' : '') + 'criado>=? AND criado<?', L = loja ? [loja] : [];
+    const fmt = { dia: '%H', semana: '%Y-%m-%d', mes: '%Y-%m-%d', ano: '%Y-%m' }[periodo];
+    const linhas = db.all(`SELECT strftime('${fmt}',criado/1000-10800,'unixepoch') k,${SOMA} FROM pedidos WHERE ${W} AND status='entregue' GROUP BY k`, [...L, a, b]), m = Object.fromEntries(linhas.map(x => [x.k, x])), serie = [];
+    const põe = (k, r) => serie.push({ r, vendas: m[k]?.vendas || 0, pedidos: m[k]?.pedidos || 0, lucro: m[k]?.lucro || 0 });
+    if (periodo === 'dia') for (let h = 0; h < 24; h++) põe(String(h).padStart(2, '0'), h + 'h');
+    else if (periodo === 'ano') { const y = new Date(a + FUSO).getUTCFullYear(); 'jan fev mar abr mai jun jul ago set out nov dez'.split(' ').forEach((r, i) => põe(`${y}-${String(i + 1).padStart(2, '0')}`, r)); }
+    else for (let t = a; t < b; t += DIA) { const d = new Date(t + FUSO); põe(d.toISOString().slice(0, 10), periodo === 'semana' ? ['dom', 'seg', 'ter', 'qua', 'qui', 'sex', 'sáb'][d.getUTCDay()] : String(d.getUTCDate())); }
+    return { periodo, ini: a, fim: b, total: db.get(`SELECT ${SOMA} FROM pedidos WHERE ${W} AND status='entregue'`, [...L, a, b]), antes: db.get(`SELECT ${SOMA} FROM pedidos WHERE ${W} AND status='entregue'`, [...L, a0, b0]), serie,
+      cancelados: db.get(`SELECT COUNT(*) n FROM pedidos WHERE ${W} AND status='cancelado'`, [...L, a, b]).n, andamento: db.get(`SELECT COUNT(*) n FROM pedidos WHERE ${W} AND status NOT IN('entregue','cancelado')`, [...L, a, b]).n,
+      pags: db.all(`SELECT pag,COUNT(*) n,SUM(total) v FROM pedidos WHERE ${W} AND status='entregue' GROUP BY pag ORDER BY v DESC`, [...L, a, b]),
+      itens: loja ? db.all(`SELECT pi.nome,SUM(pi.qtd) qtd,SUM(pi.qtd*pi.unit) receita,CASE WHEN COUNT(*)=COUNT(pi.custo) THEN SUM(pi.qtd*pi.custo) END custo FROM pedido_itens pi JOIN pedidos ON pedidos.id=pi.pedido WHERE ${W} AND status='entregue' GROUP BY pi.item,pi.nome ORDER BY receita DESC LIMIT 100`, [...L, a, b]) : [] };
+  }
+  rota('GET', '/loja/:id/relatorio/:per/:ref', 1, ({ u, p }) => relatorio(minhaLoja(u, p.id).id, p.per, p.ref));
+
+  // ---------- dono do Faminto ----------
+  rota('GET', '/dono', 2, () => {
+    const [a, b] = intervalo('mes', null, agora());
+    return { config: cfg(), clientes: db.get('SELECT COUNT(*) n FROM usuarios').n, categorias: CATEGORIAS, cupons: db.all("SELECT c.*,(SELECT COUNT(*) FROM pedidos p WHERE p.cupom=c.id AND p.status<>'cancelado') usos FROM cupons c WHERE loja IS NULL ORDER BY id DESC"),
+      lojas: db.all("SELECT l.id,l.nome,l.cat,l.status,l.logo,l.tel,l.endereco,u.nome dono_nome,u.email FROM lojas l JOIN usuarios u ON u.id=l.dono ORDER BY l.status='pendente' DESC,l.nome").map(l => ({ ...l, faixa: faixaDe(l.id), acerto: acerto(l.id), mes: db.get(`SELECT ${SOMA} FROM pedidos WHERE loja=? AND criado>=? AND criado<? AND status='entregue'`, [l.id, a, b]) })) };
+  });
+  rota('GET', '/dono/relatorio/:per/:ref', 2, ({ p }) => {
+    const r = relatorio(null, p.per, p.ref);
+    r.porLoja = db.all(`SELECT loja id,(SELECT nome FROM lojas WHERE id=pedidos.loja) nome,${SOMA} FROM pedidos WHERE criado>=? AND criado<? AND status='entregue' GROUP BY loja ORDER BY vendas DESC`, [r.ini, r.fim]);
+    return r; });
+  rota('GET', '/dono/relatorio/:per/:ref/:loja', 2, ({ p }) => relatorio(int(p.loja), p.per, p.ref));
+  rota('POST', '/dono/acertos/:id/:mes', 2, ({ p }) => { const x = acerto(int(p.id)); if (!x || x.mes !== p.mes || !x.fechado) nao(409, 'Esse mês ainda não pode ser baixado.'); db.run('INSERT INTO acertos VALUES(?,?,?,?)', [int(p.id), x.mes, x.valor, agora()]); return {}; });
+  rota('POST', '/dono/lojas/:id/:st', 2, ({ p }) => { if (!['ativa', 'bloqueada'].includes(p.st)) nao(400, 'Status inválido.'); db.run('UPDATE lojas SET status=? WHERE id=?', [p.st, p.id]); return {}; });
+  rota('POST', '/dono/cupons', 2, ({ b }) => salvarCupom(null, b));
+  rota('POST', '/dono/cupons/:c/ativo', 2, ({ p }) => { db.run('UPDATE cupons SET ativo=1-ativo WHERE id=? AND loja IS NULL', [p.c]); return {}; });
+  rota('PUT', '/dono/config', 2, ({ b }) => {
+    const num = (v, a, z) => { const n = Number(v); return Number.isFinite(n) && n >= a && n <= z ? n : nao(400, 'Revise os números informados.'); };
+    const lista = (l, extra, a, z) => { if (!Array.isArray(l) || !l.length || l.length > 10) nao(400, 'Revise os níveis.'); const r = l.map(x => ({ nome: obrig(x.nome, 'nome do nível', 20), min: int(x.min), [extra]: num(x[extra], a, z) })).sort((x, y) => x.min - y.min); r[0].min = 0; return r; };
+    const c = { pontos_por_real: num(b.pontos_por_real, 0, 100), ponto_vale: int(num(b.ponto_vale, 1, 100)), pontos_max_pct: num(b.pontos_max_pct, 0, 100), niveis: lista(b.niveis, 'mult', 0, 10), faixas: lista(b.faixas, 'pct', 0, 50), venc_dia: int(num(b.venc_dia, 1, 28)), venc_aviso: int(num(b.venc_aviso, 0, 31)) };
+    db.tx(() => { for (const k in c) db.run('INSERT INTO config VALUES(?,?) ON CONFLICT(chave) DO UPDATE SET valor=excluded.valor', [k, JSON.stringify(c[k])]); }); return cfg();
+  });
+  rota('POST', '/dono/senha', 2, ({ b }) => {
+    const u = db.get('SELECT * FROM usuarios WHERE email=?', [txt(b.email, 120).toLowerCase()]) || nao(404, 'E-mail não encontrado.'); if (u.admin) nao(400, 'Troque a sua senha no perfil.');
+    const nova = env.token().slice(0, 10); db.run('UPDATE usuarios SET senha=? WHERE id=?', [env.hash(nova), u.id]); db.run('DELETE FROM sessoes WHERE usuario=?', [u.id]); return { nova };
+  });
+
+  function chamar(metodo, caminho, corpo, token, ip = '') {
+    for (const r of rotas) {
+      const m = r.metodo === metodo && r.re.exec(caminho); if (!m) continue;
+      let u = null;
+      if (r.nivel) {
+        const s = token && db.get('SELECT u.* FROM sessoes s JOIN usuarios u ON u.id=s.usuario WHERE s.hash=? AND s.expira>?', [env.sha(token), agora()]);
+        u = s || nao(401, 'Entre na sua conta para continuar.'); if (r.nivel === 2 && !u.admin) nao(403, 'Acesso só para o dono do Faminto.');
+      }
+      return r.fn({ u, b: corpo && typeof corpo === 'object' ? corpo : {}, p: { ...m.groups }, token, ip });
+    }
+    nao(404, 'Endereço não encontrado.');
+  }
+  return { chamar, foto: id => db.get('SELECT dados FROM fotos WHERE id=?', [id])?.dados, mudar };
+}
