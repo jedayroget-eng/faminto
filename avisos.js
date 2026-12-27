@@ -39,7 +39,7 @@ async function ver() {
 }
 A.abrirChat = async d => { janela.hidden = true; bolha.hidden = true; await ir('chat', { id: d.id, como: d.como }); ver(); };
 A.fecharAviso = d => { const f = ler('fechadas') || {}; f[d.k] = +d.m; guardar('fechadas', f); janela.hidden = true; };
-setInterval(ver, 2000);
+setInterval(() => { if (!document.hidden) ver(); }, 5000);
 
 // Lembrete pequenininho do pedido em andamento, no topo da tela inicial
 const ilha = document.createElement('button'); ilha.id = 'ilha';
@@ -49,11 +49,12 @@ const encaixar = () => { const l = document.querySelector('#topo .in'); if (temP
 new MutationObserver(encaixar).observe(document.querySelector('#topo'), { childList: true });
 async function pedidoAtivo() {
   try {
-    const eu = S.eu?.id, ps = eu ? (await api('GET', '/pedidos')).filter(FASE) : []; if (S.eu?.id !== eu) return;
+    const eu = S.eu?.id, ps = eu ? (await api('GET', '/pedidos-ativos')).filter(FASE) : []; if (S.eu?.id !== eu) return;
     temPedido = !!ps.length;
     if (temPedido) { const p = ps[0], html = `<i></i><span><b>${FASE(p)}</b><small>${esc(p.loja_nome)}${ps.length > 1 ? ` · +${ps.length - 1}` : ''}</small></span>`;
       ilha.dataset.a = 'ir'; ilha.dataset.t = 'pedido'; ilha.dataset.id = p.id; ilha.setAttribute('aria-label', `Pedido em andamento: ${FASE(p)}, ${p.loja_nome}`); if (ilha.innerHTML !== html) ilha.innerHTML = html; }
     encaixar();
   } catch {}
 }
-setInterval(pedidoAtivo, 1500);
+setInterval(() => { if (!document.hidden) pedidoAtivo(); }, 6000);
+setTimeout(pedidoAtivo, 800);
