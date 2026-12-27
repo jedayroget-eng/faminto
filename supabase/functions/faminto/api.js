@@ -42,16 +42,32 @@ export function intervalo(periodo, ref, agora, desloca = 0) {
 export function criarApi(db, env) {
   const agora = () => (env.agora ? env.agora() : Date.now());
   const cfg = async () => { const c = { ...CONFIG }; for (const r of await db.all('SELECT * FROM config')) c[r.chave] = J(r.valor, c[r.chave]); return c; };
-  // acerto mensal da comissão: só cobra a partir do mês em que o controle começou
+  // ---------- plano e acerto mensal ----------
   const mesDe = t => new Date(t - 108e5).toISOString().slice(0, 7);
-  const acerto = async loja => {
-    const c = await cfg(), hoje = Math.floor((agora() - 108e5) / 864e5);
-    const meses = await db.all("SELECT to_char(to_timestamp(criado/1000-10800) at time zone 'UTC','YYYY-MM') mes, SUM(comissao-desc_plat-desc_pontos) valor FROM pedidos WHERE loja=? AND status='entregue' GROUP BY mes ORDER BY mes", [loja]);
-    const pagos = new Set((await db.all('SELECT mes FROM acertos WHERE loja=?', [loja])).map(x => x.mes));
-    const m = meses.find(x => x.mes >= c.cobrar_desde && x.valor > 0 && !pagos.has(x.mes));
-    if (!m) return null; const [y, mm] = m.mes.split('-').map(Number), vence = Date.UTC(y, mm, c.venc_dia, 12), dias = Math.floor(vence / 864e5) - hoje;
-    return { mes: m.mes, valor: m.valor, vence, dias, fechado: m.mes < mesDe(agora()), avisar: dias <= c.venc_aviso };
+  const maisMes = m => { const [y, mm] = m.split('-').map(Number); return new Date(Date.UTC(y, mm, 1)).toISOString().slice(0, 7); };
+  // Até o mês da aprovação vale o plano inicial. Depois vale a última escolha; sem escolha, só comissão (sem mensalidade).
+  const planoDe = async (loja, mes) => {
+    const { inicio } = await db.get('SELECT inicio FROM lojas WHERE id=?', [loja]);
+    const chave = !inicio || mes <= inicio ? 'inicial' : (await db.get('SELECT plano FROM planos WHERE loja=? AND mes<=? ORDER BY mes DESC LIMIT 1', [loja, mes]))?.plano || 'comissao';
+    return { chave, ...(await cfg()).planos[chave] };
   };
+  const vendidos = async loja => new Map((await db.all("SELECT to_char(to_timestamp(criado/1000-10800) at time zone 'UTC','YYYY-MM') mes, SUM(comissao-desc_plat-desc_pontos) valor FROM pedidos WHERE loja=? AND status='entregue' GROUP BY mes", [loja])).map(x => [x.mes, x.valor]));
+  // Só cobra a partir do mês em que o controle começou e em que a loja foi aprovada
+  const acerto = async loja => {
+    const c = await cfg(), hoje = Math.floor((agora() - 108e5) / 864e5), l = await db.get('SELECT inicio,status,bloqueada_desde FROM lojas WHERE id=?', [loja]);
+    if (!l.inicio) return null;
+    const vendas = await vendidos(loja), pagos = new Set((await db.all('SELECT mes FROM acertos WHERE loja=?', [loja])).map(x => x.mes));
+    for (let mes = l.inicio > c.cobrar_desde ? l.inicio : c.cobrar_desde; mes <= mesDe(agora()); mes = maisMes(mes)) {
+      if (pagos.has(mes)) continue;
+      // loja bloqueada não paga mensalidade dos meses seguintes ao bloqueio
+      const mensalidade = l.status === 'bloqueada' && mes > (l.bloqueada_desde || mes) ? 0 : (await planoDe(loja, mes)).mensal;
+      const valor = (vendas.get(mes) || 0) + mensalidade; if (valor <= 0) continue;
+      const [y, mm] = mes.split('-').map(Number), vence = Date.UTC(y, mm, c.venc_dia, 12), dias = Math.floor(vence / 864e5) - hoje;
+      return { mes, valor, mensalidade, vence, dias, fechado: mes < mesDe(agora()), avisar: dias <= c.venc_aviso };
+    }
+    return null;
+  };
+  const planoDaLoja = async loja => { const m = mesDe(agora()); return { ...await planoDe(loja, m), mes: m, proximo: await planoDe(loja, maisMes(m)), planos: (await cfg()).planos }; };
   const rotas = [], rota = (metodo, cam, nivel, fn) => rotas.push({ metodo, nivel, fn, re: new RegExp('^' + cam.replace(/:(\w+)/g, '(?<$1>[\\w-]+)') + '$') });
   const freio = async (ch, max, seg) => {
     const t = agora();
@@ -65,11 +81,6 @@ export function criarApi(db, env) {
     const ns = [...c.niveis].sort((a, b) => a.min - b.min); let i = 0; ns.forEach((n, k) => { if (gasto >= n.min) i = k; });
     return { ...ns[i], gasto, proximo: ns[i + 1] || null };
   };
-  const faixaDe = async loja => {
-    const v = (await db.get("SELECT COALESCE(SUM(sub-desc_loja),0) v FROM pedidos WHERE loja=? AND status='entregue' AND criado>?", [loja, agora() - 30 * DIA])).v;
-    const fs = [...(await cfg()).faixas].sort((a, b) => a.min - b.min); let i = 0; fs.forEach((n, k) => { if (v >= n.min) i = k; });
-    return { ...fs[i], vendas30: v, proxima: fs[i + 1] || null };
-  };
   const eu = async u => {
     const { senha, prefs, ...r } = u;
     return { ...r, prefs: J(prefs, []), nivel: await nivelDe(u.id), ponto_vale: (await cfg()).ponto_vale, enderecos: await db.all('SELECT * FROM enderecos WHERE usuario=? ORDER BY id DESC', [u.id]),
@@ -78,7 +89,7 @@ export function criarApi(db, env) {
   };
   const pubLoja = async l => {
     const a = await db.get('SELECT AVG(nota) m, COUNT(*) n FROM avaliacoes WHERE loja=?', [l.id]);
-    const { dono, pix_chave, pix_nome, pix_cidade, whats_ia, whats_id, ...r } = l;
+    const { dono, pix_chave, pix_nome, pix_cidade, whats_ia, whats_id, inicio, bloqueada_desde, ...r } = l;
     return { ...r, horarios: J(l.horarios, []), nota: a.m, avaliacoes: a.n, aberta: lojaAberta(l, agora()), tem_pix: !!pix_chave };
   };
   const pubItem = (i, comCusto) => { const { custo, excluido, ...r } = i; r.grupos = J(i.grupos, []); if (comCusto) r.custo = custo; else r.grupos.forEach(g => g.ops.forEach(o => delete o.custo)); return r; };
@@ -234,7 +245,7 @@ export function criarApi(db, env) {
     }
     const c = await cfg(), maxC = Math.floor((sub - descItens) * c.pontos_max_pct / 100), usaveis = Math.max(0, Math.min(u.pontos, Math.floor(maxC / c.ponto_vale)));
     const pts_usados = b.pontos ? usaveis : 0, desc_pontos = pts_usados * c.ponto_vale;
-    const total = sub + taxa - desc_loja - desc_plat - desc_pontos, fx = await faixaDe(l.id);
+    const total = sub + taxa - desc_loja - desc_plat - desc_pontos, fx = await planoDe(l.id, mesDe(agora()));
     // Cupom de frete da loja reduz a taxa, não o valor dos itens
     const baseCom = sub - (cupom?.loja && cupom.tipo !== 'frete' ? desc_loja : 0);
     return { l, linhas, sub, taxa, desc_loja, desc_plat, desc_pontos, pts_usados, usaveis, usaveis_valor: usaveis * c.ponto_vale, total, custo, cupom, cupomErro, tipo, com_pct: fx.pct,
@@ -330,11 +341,14 @@ export function criarApi(db, env) {
     const c = camposLoja(b), k = Object.keys(c);
     const l = await db.get(`INSERT INTO lojas(${k},dono,criado) VALUES(${k.map(() => '?')},?,?) RETURNING id`, [...Object.values(c), u.id, agora()]); return { id: l.id, eu: await eu(u) };
   });
-  rota('GET', '/loja/:id', 1, async ({ u, p }) => { const l = await minhaLoja(u, p.id); return { ...l, horarios: J(l.horarios, []), aberta: lojaAberta(l, agora()), faixa: await faixaDe(l.id), faixas: (await cfg()).faixas,
+  rota('GET', '/loja/:id', 1, async ({ u, p }) => { const l = await minhaLoja(u, p.id); return { ...l, horarios: J(l.horarios, []), aberta: lojaAberta(l, agora()), plano: await planoDaLoja(l.id),
     itens: (await db.all('SELECT * FROM itens WHERE loja=? AND excluido=0 ORDER BY secao,id', [l.id])).map(i => pubItem(i, true)), categorias: CATEGORIAS, acerto: await acerto(l.id),
     cupons: await db.all("SELECT c.*,(SELECT COUNT(*) FROM pedidos p WHERE p.cupom=c.id AND p.status<>'cancelado') usos FROM cupons c WHERE loja=? ORDER BY id DESC", [l.id]),
     avaliacoes: await db.all('SELECT a.*,u.nome FROM avaliacoes a JOIN usuarios u ON u.id=a.usuario WHERE a.loja=? ORDER BY a.criado DESC LIMIT 100', [l.id]) }; });
   rota('PUT', '/loja/:id', 1, async ({ u, p, b }) => { const l = await minhaLoja(u, p.id), c = camposLoja(b); await db.run(`UPDATE lojas SET ${Object.keys(c).map(k => k + '=?')} WHERE id=?`, [...Object.values(c), l.id]); return {}; });
+  // a troca de plano vale a partir do mês seguinte
+  rota('POST', '/loja/:id/plano', 1, async ({ u, p, b }) => { const l = await minhaLoja(u, p.id); if (!['mensal', 'comissao'].includes(b.plano)) nao(400, 'Escolha um plano.');
+    await db.run('INSERT INTO planos(loja,mes,plano) VALUES(?,?,?) ON CONFLICT(loja,mes) DO UPDATE SET plano=excluded.plano', [l.id, maisMes(mesDe(agora())), b.plano]); return {}; });
   rota('POST', '/loja/:id/pausar', 1, async ({ u, p }) => { const l = await minhaLoja(u, p.id); await db.run('UPDATE lojas SET pausada=1-pausada WHERE id=?', [l.id]); return {}; });
   rota('POST', '/loja/:id/itens', 1, async ({ u, p, b }) => {
     const l = await minhaLoja(u, p.id);
@@ -501,7 +515,7 @@ export function criarApi(db, env) {
   rota('GET', '/dono', 2, async () => {
     const [a, b] = intervalo('mes', null, agora());
     return { config: await cfg(), clientes: (await db.get('SELECT COUNT(*) n FROM usuarios')).n, categorias: CATEGORIAS, cupons: await db.all("SELECT c.*,(SELECT COUNT(*) FROM pedidos p WHERE p.cupom=c.id AND p.status<>'cancelado') usos FROM cupons c WHERE loja IS NULL ORDER BY id DESC"),
-      lojas: await Promise.all((await db.all("SELECT l.id,l.nome,l.cat,l.status,l.logo,l.tel,l.endereco,u.nome dono_nome,u.email FROM lojas l JOIN usuarios u ON u.id=l.dono ORDER BY l.status='pendente' DESC,l.nome")).map(async l => ({ ...l, faixa: await faixaDe(l.id), acerto: await acerto(l.id), mes: await db.get(`SELECT ${SOMA} FROM pedidos WHERE loja=? AND criado>=? AND criado<? AND status='entregue'`, [l.id, a, b]) }))) };
+      lojas: await Promise.all((await db.all("SELECT l.id,l.nome,l.cat,l.status,l.logo,l.tel,l.endereco,u.nome dono_nome,u.email FROM lojas l JOIN usuarios u ON u.id=l.dono ORDER BY l.status='pendente' DESC,l.nome")).map(async l => ({ ...l, plano: await planoDaLoja(l.id), acerto: await acerto(l.id), mes: await db.get(`SELECT ${SOMA} FROM pedidos WHERE loja=? AND criado>=? AND criado<? AND status='entregue'`, [l.id, a, b]) }))) };
   });
   rota('GET', '/dono/relatorio/:per/:ref', 2, async ({ p }) => {
     const r = await relatorio(null, p.per, p.ref);
@@ -509,13 +523,20 @@ export function criarApi(db, env) {
     return r; });
   rota('GET', '/dono/relatorio/:per/:ref/:loja', 2, async ({ p }) => await relatorio(int(p.loja), p.per, p.ref));
   rota('POST', '/dono/acertos/:id/:mes', 2, async ({ p }) => { const x = await acerto(int(p.id)); if (!x || x.mes !== p.mes || !x.fechado) nao(409, 'Esse mês ainda não pode ser baixado.'); await db.run('INSERT INTO acertos VALUES(?,?,?,?)', [int(p.id), x.mes, x.valor, agora()]); return {}; });
-  rota('POST', '/dono/lojas/:id/:st', 2, async ({ p }) => { if (!['ativa', 'bloqueada'].includes(p.st)) nao(400, 'Status inválido.'); await db.run('UPDATE lojas SET status=? WHERE id=?', [p.st, p.id]); return {}; });
+  rota('POST', '/dono/lojas/:id/:st', 2, async ({ p }) => { if (!['ativa', 'bloqueada'].includes(p.st)) nao(400, 'Status inválido.'); const l = await db.get('SELECT * FROM lojas WHERE id=?', [p.id]) || nao(404, 'Loja não encontrada.'), mes = mesDe(agora());
+    await db.tx(async () => {
+      if (p.st === 'bloqueada') return await db.run("UPDATE lojas SET status='bloqueada', bloqueada_desde=? WHERE id=?", [l.bloqueada_desde || mes, l.id]);
+      // ao reativar, os meses parados (sem vendas) ficam quitados com valor zero
+      if (l.bloqueada_desde) { const v = await vendidos(l.id); for (let m = maisMes(l.bloqueada_desde); m < mes; m = maisMes(m)) if (!v.has(m) && !await db.get('SELECT 1 x FROM acertos WHERE loja=? AND mes=?', [l.id, m])) await db.run('INSERT INTO acertos VALUES(?,?,?,?)', [l.id, m, 0, agora()]); }
+      await db.run("UPDATE lojas SET status='ativa', bloqueada_desde=NULL, inicio=? WHERE id=?", [l.inicio || mes, l.id]);
+    });
+    return {}; });
   rota('POST', '/dono/cupons', 2, async ({ b }) => await salvarCupom(null, b));
   rota('POST', '/dono/cupons/:c/ativo', 2, async ({ p }) => { await db.run('UPDATE cupons SET ativo=1-ativo WHERE id=? AND loja IS NULL', [p.c]); return {}; });
   rota('PUT', '/dono/config', 2, async ({ b }) => {
     const num = (v, a, z) => { const n = Number(v); return Number.isFinite(n) && n >= a && n <= z ? n : nao(400, 'Revise os números informados.'); };
     const lista = (l, extra, a, z) => { if (!Array.isArray(l) || !l.length || l.length > 10) nao(400, 'Revise os níveis.'); const r = l.map(x => ({ nome: obrig(x.nome, 'nome do nível', 20), min: int(x.min), [extra]: num(x[extra], a, z) })).sort((x, y) => x.min - y.min); r[0].min = 0; return r; };
-    const c = { pontos_por_real: num(b.pontos_por_real, 0, 100), ponto_vale: int(num(b.ponto_vale, 1, 100)), pontos_max_pct: num(b.pontos_max_pct, 0, 100), niveis: lista(b.niveis, 'mult', 0, 10), faixas: lista(b.faixas, 'pct', 0, 50), venc_dia: int(num(b.venc_dia, 1, 28)), venc_aviso: int(num(b.venc_aviso, 0, 31)) };
+    const c = { pontos_por_real: num(b.pontos_por_real, 0, 100), ponto_vale: int(num(b.ponto_vale, 1, 100)), pontos_max_pct: num(b.pontos_max_pct, 0, 100), niveis: lista(b.niveis, 'mult', 0, 10), planos: Object.fromEntries(['inicial', 'mensal', 'comissao'].map(k => [k, { mensal: int(b.planos?.[k]?.mensal), pct: num(b.planos?.[k]?.pct, 0, 50) }])), venc_dia: int(num(b.venc_dia, 1, 28)), venc_aviso: int(num(b.venc_aviso, 0, 31)) };
     await db.tx(async () => { for (const k in c) await db.run('INSERT INTO config VALUES(?,?) ON CONFLICT(chave) DO UPDATE SET valor=excluded.valor', [k, JSON.stringify(c[k])]); }); return await cfg();
   });
   rota('POST', '/dono/senha', 2, async ({ b }) => {
