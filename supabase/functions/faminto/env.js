@@ -1,4 +1,5 @@
 import { scryptSync, randomBytes, createHash, timingSafeEqual } from 'node:crypto';
+import { Buffer } from 'node:buffer';
 // E-mail: usa Brevo (BREVO_API_KEY) ou Resend (RESEND_API_KEY); o remetente vem de EMAIL_REMETENTE.
 const cfg = n => globalThis.Deno?.env.get(n) || '';
 async function postar(url, cabecalho, corpo) {
