@@ -1,4 +1,4 @@
-import { S, T, A, F, M, $, api, esc, R, foto, ir, aba, abrir, fechar, topoFolha, pintar, avisar, guardar, entrar, tema, quando, vazio, PAG, st, atual, campoFoto, cent, local, pilha } from './base.js';
+import { S, T, A, F, M, $, api, rapido, esc, R, foto, ir, aba, abrir, fechar, topoFolha, pintar, avisar, guardar, entrar, tema, quando, vazio, PAG, st, atual, campoFoto, cent, local, pilha } from './base.js';
 import { arte, ic, CAT_ARTE } from './arte.js';
 import qrcode from './vendor/qrcode.js';
 const nota = l => (l.nota ? `<span class="nota">★ ${l.nota.toFixed(1).replace('.', ',')}</span>` : '<span class="pil">Nova</span>');
@@ -8,7 +8,7 @@ const prato = i => `<button class="prato" data-a="item" data-loja="${i.loja}" da
 
 let filtro = { cat: null, gratis: false, aberta: false, ordem: '' };
 T.inicio = { aba: 'inicio', async ver() {
-  const d = await api('GET', '/lojas'); const f = filtro;
+  const d = await rapido('/lojas'); const f = filtro;
   const cats = d.categorias.filter(c => d.lojas.some(l => l.cat === c));
   let ls = d.lojas.filter(l => (!f.cat || l.cat === f.cat) && (!f.gratis || !l.taxa || l.gratis_acima) && (!f.aberta || l.aberta));
   if (f.ordem === 'nota') ls.sort((a, b) => (b.nota || 0) - (a.nota || 0)); if (f.ordem === 'tempo') ls.sort((a, b) => a.tmax - b.tmax);

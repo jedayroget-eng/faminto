@@ -1,4 +1,4 @@
-import { S, T, A, F, M, $, api, pintar, ir, aba, voltar, fechar, avisar, atual, tema, guardar, pilha } from './base.js';
+import { S, T, A, F, M, $, api, pintar, ir, aba, voltar, fechar, avisar, atual, tema, guardar, ler, pilha } from './base.js';
 import './cliente.js'; import './gestao.js'; import './avisos.js';
 Object.assign(A, { ir: ({ t, a, ...p }) => ir(t, p), aba: d => aba(d.t), voltar, fechar, recarregar: () => pintar() });
 // Bolinha girando no botão enquanto o app espera (só aparece se demorar um instante)
@@ -12,6 +12,9 @@ document.addEventListener('keydown', e => { if (e.key === 'Escape') fechar(); })
 matchMedia('(prefers-color-scheme:dark)').addEventListener('change', tema);
 // Atualiza sozinho as telas de pedidos, sem atrapalhar quem está digitando
 let tique = 0; setInterval(() => { const { t, p } = atual(), v = T[t].vivo; if (!v || !S.eu || document.hidden && t !== 'minhaLoja' || ++tique % v || !$('#folha').hidden) return; if (t === 'minhaLoja' && p.sub !== 'pedidos') return; const f = document.activeElement; if (f && /INPUT|TEXTAREA/.test(f.tagName) || [...document.querySelectorAll('main input:not([type=hidden])')].some(x => x.value)) return; pintar(); }, 1000);
-if (S.token) { try { S.eu = await api('GET', '/eu'); } catch {} }
+// Com conta já aberta neste aparelho, a tela aparece na hora e os dados são conferidos por trás
+let conferir;
+if (S.token) { S.eu = ler('eu'); const p = api('GET', '/eu').then(eu => { S.eu = eu; }); if (S.eu) conferir = p; else { try { await p; } catch {} } }
 tema(); let lj; try { lj = new URLSearchParams(location.search).get('loja'); } catch {} if (/^\d+$/.test(lj || '')) pilha.push({ t: 'loja', p: { id: lj } }); pintar();
+conferir?.then(() => { tema(); if (atual().t === 'inicio' && $('#folha').hidden) pintar(); }, e => { if (e.status === 401) pintar(); });
 window.FAM = { S, entrar: async (email, senha, t) => { const d = await api('POST', '/login', { email, senha }); S.token = d.token; S.eu = d.eu; guardar('token', d.token); tema(); pilha.splice(0, 99, { t: 'inicio', p: {} }); if (t) { const p = t === 'minhaLoja' ? { id: d.eu.lojas[0].id } : {}; pilha.push({ t: 'perfil', p: {} }); pilha.shift(); return ir(t, p); } return pintar(true); } };
