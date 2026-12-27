@@ -90,7 +90,7 @@ export function criarApi(db, env) {
   const pubLoja = async l => {
     const a = await db.get('SELECT AVG(nota) m, COUNT(*) n FROM avaliacoes WHERE loja=?', [l.id]);
     const { dono, pix_chave, pix_nome, pix_cidade, whats_ia, whats_id, inicio, bloqueada_desde, ...r } = l;
-    return { ...r, horarios: J(l.horarios, []), nota: a.m, avaliacoes: a.n, aberta: lojaAberta(l, agora()), tem_pix: !!pix_chave };
+    return { ...r, horarios: J(l.horarios, []), taxas_bairro: J(l.taxas_bairro, []), nota: a.m, avaliacoes: a.n, aberta: lojaAberta(l, agora()), tem_pix: !!pix_chave };
   };
   const pubItem = (i, comCusto) => { const { custo, excluido, ...r } = i; r.grupos = J(i.grupos, []); if (comCusto) r.custo = custo; else r.grupos.forEach(g => g.ops.forEach(o => delete o.custo)); return r; };
   const minhaLoja = async (u, id) => { const l = await db.get('SELECT * FROM lojas WHERE id=?', [id]); if (!l || (l.dono !== u.id && !u.admin)) nao(404, 'Loja não encontrada.'); return l; };
@@ -214,6 +214,12 @@ export function criarApi(db, env) {
   });
 
   // ---------- pedido ----------
+  const normBairro = s => String(s || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim().replace(/^bairro (de |da |do )?/, '').replace(/^conj /, 'conjunto ');
+  const taxaDo = async (u, l, endereco) => {
+    const lista = J(l.taxas_bairro, []); if (!lista.length || !endereco) return l.taxa;
+    const e = await db.get('SELECT bairro FROM enderecos WHERE id=? AND usuario=?', [int(endereco), u.id]), n = normBairro(e?.bairro), x = lista.find(y => normBairro(y.b) === n);
+    return x ? x.v : l.taxa;
+  };
   async function cotar(u, b) {
     const l = await db.get("SELECT * FROM lojas WHERE id=? AND status='ativa'", [int(b.loja)]) || nao(404, 'Loja não encontrada.');
     const pedidos = Array.isArray(b.itens) ? b.itens : []; if (!pedidos.length || pedidos.length > 60) nao(400, 'Seu carrinho está vazio.');
@@ -230,7 +236,7 @@ export function criarApi(db, env) {
       linhas.push({ item: i.id, nome: i.nome, qtd, unit, custo: cu, ops, sel, obs: txt(x.obs, 200) });
     }
     const tipo = b.tipo === 'retirada' ? 'retirada' : 'entrega'; if (!l[tipo]) nao(400, tipo === 'entrega' ? 'Esta loja só atende retirada.' : 'Esta loja não faz retirada.');
-    const taxa = tipo === 'retirada' || (l.gratis_acima !== null && sub >= l.gratis_acima) ? 0 : l.taxa;
+    const taxa = tipo === 'retirada' || (l.gratis_acima !== null && sub >= l.gratis_acima) ? 0 : await taxaDo(u, l, b.endereco);
     let desc_loja = 0, desc_plat = 0, descItens = 0, cupom = null, cupomErro = null; const cod = txt(b.cupom, 30).toUpperCase();
     if (cod) {
       const c = await db.get('SELECT * FROM cupons WHERE codigo=? AND ativo=1 AND (loja=? OR loja IS NULL) ORDER BY loja IS NULL', [cod, l.id]), real = v => 'R$ ' + (v / 100).toFixed(2).replace('.', ',');
@@ -335,14 +341,15 @@ export function criarApi(db, env) {
     const tmin = int(b.tmin, 0, 600);
     return { nome: obrig(b.nome, 'nome da loja', 60), descr: txt(b.descr, 300), cat: CATEGORIAS.includes(b.cat) ? b.cat : 'Outros', logo: foto(b.logo), capa: foto(b.capa), tel: txt(b.tel, 20), endereco: txt(b.endereco, 200),
       taxa: int(b.taxa), gratis_acima: intOu(b.gratis_acima), minimo: int(b.minimo), tmin, tmax: int(b.tmax, tmin, 600), entrega: bool(b.entrega), retirada: bool(b.retirada), horarios: JSON.stringify(h),
-      pix_chave: txt(b.pix_chave, 77) || null, pix_nome: txt(b.pix_nome, 25) || null, pix_cidade: txt(b.pix_cidade, 15) || null };
+      pix_chave: txt(b.pix_chave, 77) || null, pix_nome: txt(b.pix_nome, 25) || null, pix_cidade: txt(b.pix_cidade, 15) || null,
+      ...(Array.isArray(b.taxas_bairro) ? { taxas_bairro: JSON.stringify(b.taxas_bairro.slice(0, 80).map(x => ({ b: txt(x?.b, 60), v: int(x?.v) })).filter(x => x.b)) } : {}) };
   };
   rota('POST', '/minhas-lojas', 1, async ({ u, b }) => {
     if ((await db.get('SELECT COUNT(*) n FROM lojas WHERE dono=?', [u.id])).n >= 10) nao(400, 'Limite de 10 lojas por conta.');
     const c = camposLoja(b), k = Object.keys(c);
     const l = await db.get(`INSERT INTO lojas(${k},dono,criado) VALUES(${k.map(() => '?')},?,?) RETURNING id`, [...Object.values(c), u.id, agora()]); return { id: l.id, eu: await eu(u) };
   });
-  rota('GET', '/loja/:id', 1, async ({ u, p }) => { const l = await minhaLoja(u, p.id); return { ...l, horarios: J(l.horarios, []), aberta: lojaAberta(l, agora()), plano: await planoDaLoja(l.id),
+  rota('GET', '/loja/:id', 1, async ({ u, p }) => { const l = await minhaLoja(u, p.id); return { ...l, horarios: J(l.horarios, []), taxas_bairro: J(l.taxas_bairro, []), aberta: lojaAberta(l, agora()), plano: await planoDaLoja(l.id),
     itens: (await db.all('SELECT * FROM itens WHERE loja=? AND excluido=0 ORDER BY secao,id', [l.id])).map(i => pubItem(i, true)), categorias: CATEGORIAS, acerto: await acerto(l.id),
     cupons: await db.all("SELECT c.*,(SELECT COUNT(*) FROM pedidos p WHERE p.cupom=c.id AND p.status<>'cancelado') usos FROM cupons c WHERE loja=? ORDER BY id DESC", [l.id]),
     avaliacoes: await db.all('SELECT a.*,u.nome FROM avaliacoes a JOIN usuarios u ON u.id=a.usuario WHERE a.loja=? ORDER BY a.criado DESC LIMIT 100', [l.id]) }; });

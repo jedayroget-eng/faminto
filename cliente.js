@@ -3,8 +3,9 @@ import { S, T, A, F, M, $, api, rapido, esc, R, foto, ir, aba, abrir, fechar, to
 import { arte, ic, CAT_ARTE } from './arte.js';
 import { desligar } from './instalar.js';
 import qrcode from './vendor/qrcode.js';
+const faixa = l => { const v = [l.taxa, ...(l.taxas_bairro || []).map(x => x.v)], a = Math.min(...v), z = Math.max(...v); return a !== z ? `Entrega de ${R(a)} a ${R(z)}` : a ? 'Entrega ' + R(a) : ''; };
 const nota = l => (l.nota ? `<span class="nota">★ ${l.nota.toFixed(1).replace('.', ',')}</span>` : '<span class="pil">Nova</span>');
-const cardLoja = l => `<button class="loja ${l.aberta ? '' : 'fechada'}" data-a="ir" data-t="loja" data-id="${l.id}">${foto(l.logo, '', l.nome)}<span class="g"><b>${esc(l.nome)}</b><br><small>${nota(l)} · ${esc(l.cat)} · ${l.tmin}-${l.tmax} min</small><br><small>${!l.aberta ? 'Fechada agora' : !l.entrega ? 'Só retirada' : l.taxa ? 'Entrega ' + R(l.taxa) : '<span class="pil ok">Entrega grátis</span>'}</small> ${l.cupom ? `<span class="pil p">${esc(l.cupom)}</span>` : ''}</span></button>`;
+const cardLoja = l => `<button class="loja ${l.aberta ? '' : 'fechada'}" data-a="ir" data-t="loja" data-id="${l.id}">${foto(l.logo, '', l.nome)}<span class="g"><b>${esc(l.nome)}</b><br><small>${nota(l)} · ${esc(l.cat)} · ${l.tmin}-${l.tmax} min</small><br><small>${!l.aberta ? 'Fechada agora' : !l.entrega ? 'Só retirada' : faixa(l) || '<span class="pil ok">Entrega grátis</span>'}</small> ${l.cupom ? `<span class="pil p">${esc(l.cupom)}</span>` : ''}</span></button>`;
 const preco = i => `<span class="preco">${i.grupos.some(g => g.min && g.ops.some(o => o.preco)) ? '<small>a partir de </small>' : ''}${R(i.preco)}</span>${i.preco_de ? ` <s>${R(i.preco_de)}</s>` : ''}`;
 const prato = i => `<button class="prato" data-a="item" data-loja="${i.loja}" data-id="${i.id}"><span class="g"><b>${esc(i.nome)}</b>${i.loja_nome ? `<br><small>${esc(i.loja_nome)}</small>` : ''}<p>${esc(i.descr)}</p>${preco(i)}</span>${foto(i.foto, '', i.nome)}</button>`;
 
@@ -48,7 +49,7 @@ A.termo = d => { S.q = d.q; $('#q').value = d.q; buscar(); };
 T.loja = { aba: 'inicio', nome: 'Cardápio', async ver({ id }) {
   const l = await api('GET', '/lojas/' + id), secs = [...new Set(l.itens.map(i => i.secao))], fav = S.eu?.favoritos.includes(l.id);
   return `${foto(l.capa, 'capa', '')}<div class="cab lin entre">${foto(l.logo, 'lg', l.nome)}<button class="ic" data-a="fav" data-id="${l.id}" aria-pressed="${!!fav}" aria-label="Favoritar" style="${fav ? 'color:var(--p);background:var(--ps)' : ''}">${ic('cor')}</button></div>
-  <h1 style="margin:8px 0 4px">${esc(l.nome)}</h1>${ehDemo(l) ? avisoDemo : ''}<p class="m">${esc(l.descr)}</p><p style="margin:10px 0">${nota(l)} <small>(${l.avaliacoes})</small> · ${l.tmin}-${l.tmax} min · ${!l.entrega ? 'Só retirada' : l.taxa ? 'Entrega ' + R(l.taxa) : 'Entrega grátis'}</p>
+  <h1 style="margin:8px 0 4px">${esc(l.nome)}</h1>${ehDemo(l) ? avisoDemo : ''}<p class="m">${esc(l.descr)}</p><p style="margin:10px 0">${nota(l)} <small>(${l.avaliacoes})</small> · ${l.tmin}-${l.tmax} min · ${!l.entrega ? 'Só retirada' : faixa(l) || 'Entrega grátis'}</p>
   <div class="chips">${l.aberta ? '<span class="pil ok">Aberta agora</span>' : '<span class="pil p">Fechada agora</span>'}${l.minimo ? `<span class="pil">Mínimo ${R(l.minimo)}</span>` : ''}${l.gratis_acima && l.taxa ? `<span class="pil ok">Entrega grátis acima de ${R(l.gratis_acima)}</span>` : ''}${l.retirada ? '<span class="pil">Aceita retirada</span>' : ''}</div>
   ${l.cupons.map(c => `<button class="cupom" style="width:100%;margin-top:14px" data-a="usarCupom" data-c="${esc(c.codigo)}"><b>${esc(c.descr)}</b>${c.minimo ? 'A partir de ' + R(c.minimo) : 'Sem valor mínimo'} · <code>${esc(c.codigo)}</code></button>`).join('')}
   ${secs.map(s => `<h2>${esc(s)}</h2>${l.itens.filter(i => i.secao === s).map(prato).join('')}`).join('') || vazio('Cardápio em montagem.')}
@@ -88,7 +89,8 @@ F.por = b => {
 
 T.cesta = { nome: 'Sacola', login: true, semBarra: true, async ver() {
   const c = S.cesta, o = S.cot; if (!c.itens.length) return vazio('Sua sacola está vazia.', '<button class="bt" data-a="aba" data-t="inicio">Ver lojas</button>');
-  const corpo = { loja: c.loja, itens: c.itens, tipo: o.tipo, cupom: o.cupom, pontos: o.pontos }; let q, erro = '';
+  const lista = S.eu.enderecos; if (!lista.some(e => e.id == o.end)) o.end = lista[0]?.id;
+  const corpo = { loja: c.loja, itens: c.itens, endereco: o.end, tipo: o.tipo, cupom: o.cupom, pontos: o.pontos }; let q, erro = '';
   const linhas = `<h1>${esc(c.nome)}</h1>${c.demo ? avisoDemo : ''}${c.itens.map((x, k) => `<div class="prato">${foto(x.foto).replace('class="foto "', 'class="foto" style="width:64px;height:56px"')}<div class="g"><b>${esc(x.nome)}</b><br><small>${esc([...x.ops, x.obs].filter(Boolean).join(' · '))}</small><div class="preco">${R(x.unit * x.qtd)}</div></div><span class="qt" style="align-self:center"><button data-a="mudaQtd" data-k="${k}" data-d="-1" aria-label="Menos">−</button><span>${x.qtd}</span><button data-a="mudaQtd" data-k="${k}" data-d="1" aria-label="Mais">+</button></span></div>`).join('')}`;
   try { q = await api('POST', '/cotar', corpo); } catch (e) { if (e.status === 401) throw e; return linhas + `<p class="erro" style="margin-top:16px">${esc(e.message)}</p>`; }
   q.linhas.forEach((l, k) => { c.itens[k].unit = l.unit; }); guardar('cesta', c); S.q_ = q;
