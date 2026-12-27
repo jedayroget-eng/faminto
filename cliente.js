@@ -48,7 +48,7 @@ A.termo = d => { S.q = d.q; $('#q').value = d.q; buscar(); };
 T.loja = { aba: 'inicio', nome: 'Cardápio', async ver({ id }) {
   const l = await api('GET', '/lojas/' + id), secs = [...new Set(l.itens.map(i => i.secao))], fav = S.eu?.favoritos.includes(l.id);
   return `${foto(l.capa, 'capa', '')}<div class="cab lin entre">${foto(l.logo, 'lg', l.nome)}<button class="ic" data-a="fav" data-id="${l.id}" aria-pressed="${!!fav}" aria-label="Favoritar" style="${fav ? 'color:var(--p);background:var(--ps)' : ''}">${ic('cor')}</button></div>
-  <h1 style="margin:8px 0 4px">${esc(l.nome)}</h1>${l.demo ? avisoDemo : ''}<p class="m">${esc(l.descr)}</p><p style="margin:10px 0">${nota(l)} <small>(${l.avaliacoes})</small> · ${l.tmin}-${l.tmax} min · ${!l.entrega ? 'Só retirada' : l.taxa ? 'Entrega ' + R(l.taxa) : 'Entrega grátis'}</p>
+  <h1 style="margin:8px 0 4px">${esc(l.nome)}</h1>${ehDemo(l) ? avisoDemo : ''}<p class="m">${esc(l.descr)}</p><p style="margin:10px 0">${nota(l)} <small>(${l.avaliacoes})</small> · ${l.tmin}-${l.tmax} min · ${!l.entrega ? 'Só retirada' : l.taxa ? 'Entrega ' + R(l.taxa) : 'Entrega grátis'}</p>
   <div class="chips">${l.aberta ? '<span class="pil ok">Aberta agora</span>' : '<span class="pil p">Fechada agora</span>'}${l.minimo ? `<span class="pil">Mínimo ${R(l.minimo)}</span>` : ''}${l.gratis_acima && l.taxa ? `<span class="pil ok">Entrega grátis acima de ${R(l.gratis_acima)}</span>` : ''}${l.retirada ? '<span class="pil">Aceita retirada</span>' : ''}</div>
   ${l.cupons.map(c => `<button class="cupom" style="width:100%;margin-top:14px" data-a="usarCupom" data-c="${esc(c.codigo)}"><b>${esc(c.descr)}</b>${c.minimo ? 'A partir de ' + R(c.minimo) : 'Sem valor mínimo'} · <code>${esc(c.codigo)}</code></button>`).join('')}
   ${secs.map(s => `<h2>${esc(s)}</h2>${l.itens.filter(i => i.secao === s).map(prato).join('')}`).join('') || vazio('Cardápio em montagem.')}
@@ -56,6 +56,7 @@ T.loja = { aba: 'inicio', nome: 'Cardápio', async ver({ id }) {
 } };
 A.fav = async d => { if (!S.eu) return aba('perfil'); S.eu = await api('POST', '/favoritos/' + d.id); pintar(); };
 
+const ehDemo = l => !!l.demo || /loja de demonstração/i.test(l.descr || '');
 const avisoDemo = '<p class="pil y" style="margin:10px 0;white-space:normal">Loja de demonstração: nenhum pedido é preparado nem entregue.</p>';
 const btDemo = `<button class="bt b2 cheio" style="margin-top:18px" data-a="ir" data-t="demo">Ambiente de teste</button>`;
 T.demo = { aba: 'perfil', nome: 'Ambiente de teste', async ver() {
@@ -80,7 +81,7 @@ A.qtd = d => { it.qtd = Math.max(1, Math.min(99, it.qtd + +d.d)); atItem(); };
 F.por = b => {
   const sel = selAtual(), falta = it.i.grupos.find((g, k) => sel[k].length < g.min); if (falta) throw new Error(`Escolha: ${falta.nome}.`);
   const põe = () => { const n = { id: it.i.id, nome: it.i.nome, foto: it.i.foto, qtd: it.qtd, unit: unit(), sel, ops: sel.flatMap((s, k) => s.map(o => it.i.grupos[k].ops[o].nome)), obs: b.obs.trim() }, ig = S.cesta.itens.find(x => x.id === n.id && x.obs === n.obs && JSON.stringify(x.sel) === JSON.stringify(sel));
-    if (ig) ig.qtd += n.qtd; else S.cesta.itens.push(n); S.cesta.loja = it.l.id; S.cesta.nome = it.l.nome; S.cesta.demo = !!it.l.demo; guardar('cesta', S.cesta); fechar(); avisar('Adicionado à sacola.'); pintar(); };
+    if (ig) ig.qtd += n.qtd; else S.cesta.itens.push(n); S.cesta.loja = it.l.id; S.cesta.nome = it.l.nome; S.cesta.demo = ehDemo(it.l); guardar('cesta', S.cesta); fechar(); avisar('Adicionado à sacola.'); pintar(); };
   if (S.cesta.itens.length && S.cesta.loja !== it.l.id) { A.trocaSim = () => { S.cesta = { loja: null, itens: [] }; põe(); }; abrir(topoFolha('Trocar de loja?') + `<p>Sua sacola tem itens de ${esc(S.cesta.nome)}. Para pedir em ${esc(it.l.nome)}, ela será esvaziada.</p><div class="pe"><button class="bt b2 g" data-a="fechar">Manter</button><button class="bt g" data-a="trocaSim">Trocar</button></div>`); return; }
   põe();
 };
@@ -124,7 +125,7 @@ T.pedidos = { aba: 'pedidos', login: true, vivo: 15, async ver() {
 A.repetir = async d => {
   const p = await api('GET', '/pedidos/' + d.id), l = await api('GET', '/lojas/' + p.loja), its = []; let fora = 0;
   for (const x of p.itens) { const i = l.itens.find(y => y.id === x.item); if (!i || i.grupos.some((g, k) => (x.sel[k] || []).length < g.min || (x.sel[k] || []).some(o => !g.ops[o]))) { fora++; continue; } its.push({ id: i.id, nome: i.nome, foto: i.foto, qtd: x.qtd, sel: x.sel, ops: i.grupos.flatMap((g, k) => (x.sel[k] || []).map(o => g.ops[o].nome)), obs: x.obs || '', unit: i.preco + i.grupos.reduce((a, g, k) => a + (x.sel[k] || []).reduce((b, o) => b + g.ops[o].preco, 0), 0) }); }
-  if (!its.length) return avisar('Esses itens não estão mais disponíveis.'); S.cesta = { loja: l.id, nome: l.nome, demo: !!l.demo, itens: its }; guardar('cesta', S.cesta); ir('cesta'); if (fora) avisar(`${fora} item saiu do cardápio e não foi incluído.`);
+  if (!its.length) return avisar('Esses itens não estão mais disponíveis.'); S.cesta = { loja: l.id, nome: l.nome, demo: ehDemo(l), itens: its }; guardar('cesta', S.cesta); ir('cesta'); if (fora) avisar(`${fora} item saiu do cardápio e não foi incluído.`);
 };
 const estrelas = (nome, rotulo) => `<fieldset class="estrelas"><legend>${rotulo}</legend><div>${[5, 4, 3, 2, 1].map(n => `<input type="radio" id="${nome}${n}" name="${nome}" value="${n}"><label for="${nome}${n}" title="${n} de 5">★</label>`).join('')}</div></fieldset>`;
 const formNota = p => `<form data-f="avaliar" class="cx"><input type="hidden" name="id" value="${p.id}">${estrelas('nota_pedido', 'O pedido')}${estrelas('nota', 'A loja')}${estrelas('nota_entrega', p.tipo === 'retirada' ? 'A retirada' : 'A entrega')}<label>Conte mais (opcional)<textarea name="texto" maxlength="500"></textarea></label><button class="bt">Enviar avaliação</button></form>`;
