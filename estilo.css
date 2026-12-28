@@ -9,6 +9,9 @@ button,input,select,textarea{font:inherit;color:inherit}button{cursor:pointer;bo
 :focus-visible{outline:3px solid var(--y);outline-offset:2px}small,.m{color:var(--m)}small{font-size:13.5px}
 @media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
 main{max-width:640px;margin:auto;padding:16px 16px 120px}main.largo{max-width:1120px}
+/* categorias do cardápio, presas abaixo do topo */
+.secoes{position:sticky;top:var(--topo,63px);z-index:3;display:flex;gap:8px;overflow-x:auto;scrollbar-width:none;margin:14px -16px 0;padding:9px 16px;background:var(--bg);border-bottom:1px solid var(--l)}.secoes::-webkit-scrollbar{display:none}.secoes .chip{flex:none;white-space:nowrap}
+h2[data-sec]{scroll-margin-top:calc(var(--topo,63px) + 66px)}
 #topo{position:sticky;top:0;z-index:5;background:var(--bg);border-bottom:1px solid var(--l)}
 #topo .in{max-width:640px;margin:auto;display:flex;align-items:center;gap:10px;padding:10px 16px;min-height:58px}#topo.largo .in{max-width:1120px}
 .marca{display:block;height:52px;width:auto;border-radius:10px}

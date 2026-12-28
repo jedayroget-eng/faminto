@@ -48,6 +48,7 @@ export async function pintar(topo) {
   app.classList.toggle('largo', !!tela.largo); $('#topo').classList.toggle('largo', !!tela.largo); if (topo) scrollTo(0, 0);
   const aba = tela.aba || 'inicio', raiz = pilha.length === 1;
   $('#topo').innerHTML = (local ? local.faixa(S) : '') + `<div class="in">${raiz ? '<img class="marca" src="marca.svg" alt="Faminto">' : `<button class="ic" data-a="voltar" aria-label="Voltar">${ic('volta')}</button><h3 class="g">${esc(tela.nome || '')}</h3>`}${raiz && S.eu ? `<button class="fim pil y" data-a="ir" data-t="fidelidade" style="padding:8px 12px">${S.eu.pontos} pontos</button>` : ''}</div>${t === 'inicio' ? `<div class="procura"><button data-a="buscar">${ic('busca')}<span>Busque por prato ou loja</span></button></div>` : ''}`;
+  document.documentElement.style.setProperty('--topo', $('#topo').offsetHeight + 'px'); dispatchEvent(new Event('scroll'));
   $('#barra').innerHTML = tela.semBarra ? '' : cesta() + `<nav aria-label="Principal">${[['inicio', 'Início', 'casa'], ['busca', 'Busca', 'busca'], ['pedidos', 'Pedidos', 'ped'], ['perfil', 'Perfil', 'eu']].map(([k, r, i]) => `<button data-a="aba" data-t="${k}" class="${aba === k ? 'on' : ''}">${ic(i)}${r}</button>`).join('')}</nav>`;
 }
 const cesta = () => { const c = S.cesta.itens, n = c.reduce((a, x) => a + x.qtd, 0); return n && ['inicio', 'busca', 'loja'].includes(atual().t) ? `<button class="cesta" data-a="ir" data-t="cesta"><span>Ver sacola · ${n} ${n > 1 ? 'itens' : 'item'}</span><span>${R(c.reduce((a, x) => a + x.unit * x.qtd, 0))}</span></button>` : ''; };

@@ -52,9 +52,24 @@ T.loja = { aba: 'inicio', nome: 'Cardápio', async ver({ id }) {
   <h1 style="margin:8px 0 4px">${esc(l.nome)}</h1>${ehDemo(l) ? avisoDemo : ''}<p class="m">${esc(l.descr)}</p><p style="margin:10px 0">${nota(l)} <small>(${l.avaliacoes})</small> · ${l.tmin}-${l.tmax} min · ${!l.entrega ? 'Só retirada' : faixa(l) || 'Entrega grátis'}</p>
   <div class="chips">${l.aberta ? '<span class="pil ok">Aberta agora</span>' : '<span class="pil p">Fechada agora</span>'}${l.minimo ? `<span class="pil">Mínimo ${R(l.minimo)}</span>` : ''}${l.gratis_acima && l.taxa ? `<span class="pil ok">Entrega grátis acima de ${R(l.gratis_acima)}</span>` : ''}${l.retirada ? '<span class="pil">Aceita retirada</span>' : ''}</div>
   ${l.cupons.map(c => `<button class="cupom" style="width:100%;margin-top:14px" data-a="usarCupom" data-c="${esc(c.codigo)}"><b>${esc(c.descr)}</b>${c.minimo ? 'A partir de ' + R(c.minimo) : 'Sem valor mínimo'} · <code>${esc(c.codigo)}</code></button>`).join('')}
-  ${secs.map(s => `<h2>${esc(s)}</h2>${l.itens.filter(i => i.secao === s).map(prato).join('')}`).join('') || vazio('Cardápio em montagem.')}
+  ${secs.length > 1 ? `<nav class="secoes" aria-label="Categorias do cardápio">${secs.map((s, k) => `<button class="chip ${k ? '' : 'on'}" data-a="secao" data-k="${k}">${esc(s || 'Outros')}</button>`).join('')}</nav>` : ''}
+  ${secs.map((s, k) => `<h2 data-sec="${k}">${esc(s || 'Outros')}</h2>${l.itens.filter(i => i.secao === s).map(prato).join('')}`).join('') || vazio('Cardápio em montagem.')}
   ${l.coment.length ? `<h2>Avaliações</h2>${l.coment.map(a => `<div class="cx"><span class="nota">${'★'.repeat(a.nota)}</span> <b>${esc(a.nome)}</b><p>${esc(a.texto)}</p>${a.resposta ? `<small>Resposta da loja: ${esc(a.resposta)}</small>` : ''}</div>`).join('')}` : ''}`;
 } };
+// Barra de categorias do cardápio: toca e vai até a seção; rolando, a categoria atual fica marcada
+let secFixa = null;
+const marcarSecao = () => {
+  const barra = document.querySelector('.secoes'); if (!barra) return;
+  const limite = barra.getBoundingClientRect().bottom + 24; let k = 0;
+  document.querySelectorAll('h2[data-sec]').forEach(h => { if (h.getBoundingClientRect().top <= limite) k = +h.dataset.sec; });
+  const b = barra.children[secFixa ?? k]; if (!b || b.classList.contains('on')) return;
+  barra.querySelector('.on')?.classList.remove('on'); b.classList.add('on');
+  barra.scrollTo({ left: b.offsetLeft - (barra.clientWidth - b.offsetWidth) / 2, behavior: 'smooth' });
+};
+addEventListener('scroll', marcarSecao, { passive: true });
+for (const e of ['touchstart', 'wheel', 'mousedown', 'keydown']) addEventListener(e, () => { secFixa = null; }, { passive: true, capture: true });
+A.secao = d => { secFixa = +d.k; document.querySelector(`h2[data-sec="${d.k}"]`)?.scrollIntoView({ behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' }); marcarSecao(); };
+
 A.fav = async d => { if (!S.eu) return aba('perfil'); S.eu = await api('POST', '/favoritos/' + d.id); pintar(); };
 
 const ehDemo = l => !!l.demo || /loja de demonstração/i.test(l.descr || '');
